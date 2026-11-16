@@ -1,0 +1,16 @@
+{
+  "name": "ChangeGoldPCMaxPoints",
+  "version": "1.0.0",
+  "description": "Changes the maximum Gold PC / Mileage points from default 300 to a custom limit (default 1000, max: 99999). Matches WARP patch ChangeGoldPCMaxPoints.",
+  "settings": {
+    "section": "ChangeGoldPCMaxPoints",
+    "groups": [
+      {
+        "name": "",
+        "fields": [
+          {"id": "MaxPoints", "label": "Max Gold PC Points", "type": "text", "default": "1000"}
+        ]
+      }
+    ]
+  }
+}

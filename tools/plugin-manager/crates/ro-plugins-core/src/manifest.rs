@@ -180,6 +180,56 @@ pub fn write_disabled(plugins: &Path, names: &[String]) -> io::Result<()> {
     fs::rename(&temporary, &path)
 }
 
+/// How one setting is edited. `OptionalText` is a tick plus a text box (the key is written only when ticked),
+/// `Text` is an always-present text box, `Toggle` is an on/off that writes `key = 1` when on, and `List` is a
+/// dynamic set of `key = value` rows the user can add to and remove from (it owns every section key no other field
+/// claims), for open-ended sections such as CustomDLL's list of DLLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    OptionalText,
+    Text,
+    Toggle,
+    List,
+}
+
+impl FieldKind {
+    fn parse(text: &str) -> FieldKind {
+        match text {
+            "text" => FieldKind::Text,
+            "toggle" => FieldKind::Toggle,
+            "list" => FieldKind::List,
+            _ => FieldKind::OptionalText,
+        }
+    }
+}
+
+/// One editable setting, keyed by `id` (the exact ini key the plugin reads). For a `List` field `id` is unused and
+/// `key_label`/`value_label` name its two columns.
+#[derive(Debug, Clone)]
+pub struct SettingsField {
+    pub id: String,
+    pub label: String,
+    pub kind: FieldKind,
+    pub default: String,
+    pub key_label: String,
+    pub value_label: String,
+}
+
+/// A labelled group of fields, shown together in the editor.
+#[derive(Debug, Clone)]
+pub struct SettingsGroup {
+    pub name: String,
+    pub fields: Vec<SettingsField>,
+}
+
+/// A plugin's settings schema: which ini section to write and the fields to show. Declared in plugin.json so the
+/// manager needs no per-plugin code; the plugin reads the same ini at run time.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub section: String,
+    pub groups: Vec<SettingsGroup>,
+}
+
 /// `Plugins/<Name>/plugin.json`: the build's source manifest. Only the fields the manager shows are kept.
 #[derive(Debug, Clone, Default)]
 pub struct PluginJson {
@@ -187,6 +237,7 @@ pub struct PluginJson {
     pub version: String,
     pub description: String,
     pub dependencies: Vec<(String, String)>,
+    pub settings: Option<Settings>,
 }
 
 impl PluginJson {
@@ -200,8 +251,56 @@ impl PluginJson {
             .and_then(|v| v.as_object())
             .map(|map| map.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned())).collect())
             .unwrap_or_default();
-        Ok(PluginJson { name: field("name"), version: field("version"), description: field("description"), dependencies })
+        Ok(PluginJson {
+            name: field("name"),
+            version: field("version"),
+            description: field("description"),
+            dependencies,
+            settings: parse_settings(value.get("settings")),
+        })
     }
+}
+
+/// Parse the optional "settings" object of plugin.json; a malformed schema is simply dropped.
+fn parse_settings(value: Option<&serde_json::Value>) -> Option<Settings> {
+    let object = value?.as_object()?;
+    let section = object.get("section").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    if section.is_empty() {
+        return None;
+    }
+    let groups = object
+        .get("groups")?
+        .as_array()?
+        .iter()
+        .filter_map(|group| {
+            let group = group.as_object()?;
+            let name = group.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+            let fields = group
+                .get("fields")?
+                .as_array()?
+                .iter()
+                .filter_map(|field| {
+                    let field = field.as_object()?;
+                    let str_field = |key: &str| field.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+                    let kind = FieldKind::parse(&str_field("type"));
+                    let id = str_field("id");
+                    if id.is_empty() && kind != FieldKind::List {
+                        return None;
+                    }
+                    Some(SettingsField {
+                        label: field.get("label").and_then(|v| v.as_str()).unwrap_or(&id).to_owned(),
+                        default: str_field("default"),
+                        key_label: str_field("keyLabel"),
+                        value_label: str_field("valueLabel"),
+                        kind,
+                        id,
+                    })
+                })
+                .collect();
+            Some(SettingsGroup { name, fields })
+        })
+        .collect();
+    Some(Settings { section, groups })
 }
 
 /// Every `<sources>/<Name>/plugin.json` by name; unreadable files are skipped.

@@ -85,6 +85,17 @@ def apply(image):
     symbols = exported_symbols(image.exe.with_suffix(".map"))
     if not symbols:
         raise PatchError("no C++ symbols in the linker map")
+    # Stable aliases for the Lua C API used by plugins. Resolve each address
+    # from THIS executable's map, never from a previous link's virtual address.
+    for exported, original in {
+        "RoLuaLoadFile": "_luaL_loadfile",
+        "RoLuaNewState": "_luaL_newstate",
+        "RoLuaClose": "_lua_close",
+        "RoLuaPCall": "_lua_pcall",
+        "RoLuaGetTop": "_lua_gettop",
+        "RoLuaToString": "_lua_tolstring",
+    }.items():
+        symbols[exported] = (image.symbol(original), True)
 
     imports = {(entry.dll.lower(), imp.name): imp.address
                for entry in image.pe.DIRECTORY_ENTRY_IMPORT for imp in entry.imports}

@@ -1,0 +1,36 @@
+{
+  "name": "CustomLub",
+  "version": "1.0.1",
+  "description": "Loads custom lua files in place of the client's hardcoded System lub files (Iteminfo, Towninfo, MapInfo, AchievementList, Tipbox, QuestInfo, and more). Configure the mappings in the manager, or in plugins\\CustomLub.ini.",
+  "settings": {
+    "section": "CustomLub",
+    "groups": [
+      {
+        "name": "Data",
+        "fields": [
+          {"id": "SystemEN\\iteminfo.lua", "label": "Item database", "type": "optional_text", "default": "SystemEN\\iteminfo.lua"},
+          {"id": "System\\Towninfo.lub", "label": "Town / city data", "type": "optional_text", "default": "SystemEN\\Towninfo.lub"},
+          {"id": "system\\mapInfo_true.lub", "label": "Map name banners", "type": "optional_text", "default": "SystemEN\\mapInfo.lub"},
+          {"id": "system\\Achievement_list.lub", "label": "Achievement list", "type": "optional_text", "default": "SystemEN\\achievements.lub"},
+          {"id": "System\\tipbox.lua", "label": "Loading tips (.lua)", "type": "optional_text", "default": "SystemEN\\tipbox.lua"},
+          {"id": "System\\tipbox.lub", "label": "Loading tips (.lub)", "type": "optional_text", "default": "SystemEN\\tipbox.lub"},
+          {"id": "System\\monster_size_effect_new.lub", "label": "Monster size effects", "type": "optional_text", "default": "SystemEN\\monster_size_effect.lub"},
+          {"id": "system\\PetEvolutionCln_true.lub", "label": "Pet evolution", "type": "optional_text", "default": "SystemEN\\PetEvolution.lub"},
+          {"id": "System\\CheckAttendance.lub", "label": "Attendance check-in", "type": "optional_text", "default": "SystemEN\\CheckAttendance.lub"},
+          {"id": "System\\ChangeMaterial.lub", "label": "Crafting materials", "type": "optional_text", "default": "SystemEN\\ChangeMaterial.lub"},
+          {"id": "System\\PrivateAirplane_True.lub", "label": "Private airship", "type": "optional_text", "default": "SystemEN\\PrivateAirplane.lub"},
+          {"id": "System\\QuestClassificationInfo.lub", "label": "Quest categories", "type": "optional_text", "default": "SystemEN\\QuestClassificationInfo.lub"}
+        ]
+      },
+      {
+        "name": "Quest lists (no extension)",
+        "fields": [
+          {"id": "system\\OngoingQuestInfoList_Sakray", "label": "Ongoing quests (Sakray)", "type": "optional_text", "default": "SystemEN\\OngoingQuests"},
+          {"id": "system\\OngoingQuestInfoList_True", "label": "Ongoing quests (Main)", "type": "optional_text", "default": "SystemEN\\OngoingQuests"},
+          {"id": "system\\RecommendedQuestInfoList_Sakray", "label": "Recommended quests (Sakray)", "type": "optional_text", "default": "SystemEN\\RecommendedQuests"},
+          {"id": "system\\RecommendedQuestInfoList_True", "label": "Recommended quests (Main)", "type": "optional_text", "default": "SystemEN\\RecommendedQuests"}
+        ]
+      }
+    ]
+  }
+}

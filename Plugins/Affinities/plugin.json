@@ -1,0 +1,6 @@
+{
+  "name": "Affinities",
+  "version": "0.1.0",
+  "description": "Adds six affinity equipment slots to Alt+Q, with three initially unlocked. Uses the server's guarded AFFS/0141 unlock protocol and optional AffinityHUD/WAffinityHUD Lua configuration. Does not expand card slots or random-option packet layouts.",
+  "libs": ["user32.lib"]
+}

@@ -28,6 +28,8 @@ python scripts/build.py --install <client> --exe-name Ragexe.plugins.exe ...
 ```
 
 `--install` copies the patched exe (as `Ragexe.exe` by default), `RoPluginHost.dll` and `plugins/<Name>.dll/.pdb/.plugin`.
+`--no-exe` skips rebuilding rodecomp, but installation still copies the staged executable: plugins contain absolute
+data addresses from that exact build. Do not update the plugins while retaining an executable from another build.
 The exe can have any file name: `--exe-name Ragexe.plugins.exe` installs it next to your own `Ragexe.exe`
 without overwriting it. Plugins link `Ragexe.lib` with `/DELAYLOAD:Ragexe.exe`, and the SDK's
 `RoPluginDelayLoad.cpp` has a delay-load hook (`__pfnDliNotifyHook2`) that binds that import to the running exe
@@ -112,6 +114,14 @@ RendererDX12  1.1.0    -                              off       off        turne
 ```
 
 ## Writing a plugin
+
+`IgnoreErrors` provides five independent, initially disabled switches for resource,
+palette, Lua, quest and Entry Queue dialogs in the manager. See
+[its configuration and behavior](Plugins/IgnoreErrors/README.md).
+
+`Affinities` adds six affinity equipment slots to Alt+Q with the guarded server
+unlock protocol and a Lua-configurable panel. See [setup and protocol requirements](Plugins/Affinities/README.md),
+including the separate requirement for matching card/random-option packet layouts.
 
 1. Create `Plugins/<Name>/plugin.json` and one or more `.cpp` files. Include `RoPlugin.h` and any `rodecomp/Source`
    headers: exe functions and globals are callable as if they were your own (`Ragexe.lib` + `RagexeGlobals.obj`).

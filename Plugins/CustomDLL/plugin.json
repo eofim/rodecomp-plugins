@@ -1,0 +1,19 @@
+{
+  "name": "CustomDLL",
+  "version": "1.0.0",
+  "description": "Loads custom DLLs at client startup and optionally calls their exported functions. For anticheat, custom rendering or server-specific modules. Configure the DLLs in the manager or in plugins\\CustomDLL.ini.",
+  "libs": ["user32.lib"],
+  "settings": {
+    "section": "CustomDLL",
+    "groups": [
+      {
+        "name": "",
+        "fields": [
+          {"id": "ContinueOnError", "label": "Start the game even if a DLL fails (default: abort)", "type": "toggle"},
+          {"id": "HideErrors", "label": "Hide the error popup when a DLL fails", "type": "toggle"},
+          {"type": "list", "label": "DLLs to load at startup", "keyLabel": "DLL file", "valueLabel": "Functions to call (comma-separated)"}
+        ]
+      }
+    ]
+  }
+}

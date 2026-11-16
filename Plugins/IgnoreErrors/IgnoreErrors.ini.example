@@ -1,0 +1,8 @@
+; Copy to plugins\IgnoreErrors.ini. Restart the client after editing.
+; 0 = show the original dialog; 1 = suppress the popup and report in game chat.
+[IgnoreErrors]
+IgnoreRsrcErr=0
+IgnorePalErr=0
+IgnoreLuaErr=0
+IgnoreQuestErr=0
+IgnoreEntryQueueErr=0

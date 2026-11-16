@@ -1,0 +1,16 @@
+{
+  "name": "ResizeNpcBox",
+  "version": "1.0.0",
+  "description": "Raises the character limit of the NPC text input dialog (the box an NPC opens for typed answers) from the default 70 to a custom value. Useful for NPCs that accept longer text. Configure in the manager or plugins\\ResizeNpcBox.ini.",
+  "settings": {
+    "section": "ResizeNpcBox",
+    "groups": [
+      {
+        "name": "",
+        "fields": [
+          {"id": "MaxLength", "label": "NPC input max characters", "type": "text", "default": "4096"}
+        ]
+      }
+    ]
+  }
+}

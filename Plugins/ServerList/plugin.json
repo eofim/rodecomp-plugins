@@ -1,0 +1,7 @@
+{
+  "name": "ServerList",
+  "version": "1.0.1",
+  "description": "Restores the Ragnarok Online Server Selection screen (UISelectServiceWnd) on startup, allowing players to select from multiple connections in clientinfo.xml before authenticating.",
+  "dependencies": {},
+  "libs": []
+}

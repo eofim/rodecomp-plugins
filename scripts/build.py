@@ -41,6 +41,10 @@ import semver
 
 ROOT = Path(__file__).resolve().parent.parent
 RODECOMP = ROOT / "rodecomp"
+if not (RODECOMP / "build" / "exe" / "Ragexe.exe").exists() and (ROOT.parent / "rodecomp" / "build" / "exe" / "Ragexe.exe").exists():
+    RODECOMP = ROOT.parent / "rodecomp"
+elif not (RODECOMP / "scripts" / "exe").exists() and (ROOT.parent / "rodecomp" / "scripts" / "exe").exists():
+    RODECOMP = ROOT.parent / "rodecomp"
 sys.path.insert(0, str(RODECOMP / "scripts" / "exe"))
 import build_exe  # noqa: E402
 import postprocess  # noqa: E402
@@ -146,7 +150,7 @@ def load_manifest(directory: Path) -> Plugin:
         sys.exit(f"{where}: {error}")
     if not isinstance(data, dict):
         sys.exit(f"{where}: expected an object")
-    unknown = data.keys() - {"name", "version", "description", "dependencies", "libs"}
+    unknown = data.keys() - {"name", "version", "description", "dependencies", "libs", "settings"}
     if unknown:
         sys.exit(f"{where}: unknown keys {sorted(unknown)}")
     if data.get("name") != directory.name:
@@ -219,14 +223,13 @@ def main():
     parser.add_argument("--exe-name", default="Ragexe.exe",
                         help="file name of the installed exe (default Ragexe.exe); plugins bind to any name")
     args = parser.parse_args()
-
     plugins = {p.name: p for p in map(load_manifest, sorted(d for d in PLUGINS.iterdir() if d.is_dir() and d not in (HOST_DIR, SDK_DIR)))}
     if args.plugin and args.plugin not in plugins:
         sys.exit(f"--plugin {args.plugin}: no such plugin (have {', '.join(sorted(plugins))})")
     order = resolve(plugins, [args.plugin] if args.plugin else list(plugins))
     print("plugins: " + ", ".join(f"{p.name} {p.version}" for p in order), flush=True)
 
-    out = Path(args.out)
+    out = Path(args.out).resolve()
     if not args.no_exe:
         command = [sys.executable, str(RODECOMP / "scripts" / "exe" / "build_exe.py")]
         if args.toolchain:
@@ -288,14 +291,30 @@ def main():
     if args.install:
         target = Path(args.install)
         (target / "plugins").mkdir(parents=True, exist_ok=True)
-        exe_name = Path(args.exe_name)
-        for name in (exe_name.name, exe_name.with_suffix(".pdb").name):
-            shutil.copy2(exe_dir / ("Ragexe" + Path(name).suffix), target / name)
-        shutil.copy2(out / "RoPluginHost.dll", target / "RoPluginHost.dll")
+        # --no-exe skips upstream compilation, not deployment. Plugins above
+        # were linked against THIS staged exe/globals; retaining an older exe
+        # leaves absolute data references pointing into unrelated sections.
+        install_executable(exe_dir, target, args.exe_name)
+        try:
+            shutil.copy2(out / "RoPluginHost.dll", target / "RoPluginHost.dll")
+        except PermissionError:
+            print("Warning: RoPluginHost.dll in target is in use, skipped")
         for dll in built:
             for path in (dll, dll.with_suffix(".pdb"), dll.with_suffix(".plugin")):
-                shutil.copy2(path, target / "plugins" / path.name)
+                if path.exists():
+                    shutil.copy2(path, target / "plugins" / path.name)
         print(f"installed into {target}")
+
+
+def install_executable(exe_dir: Path, target: Path, exe_name: str):
+    name = Path(exe_name)
+    if name.name != exe_name or name.suffix.lower() != ".exe":
+        raise ValueError("--exe-name must be an executable basename")
+    # The executable is mandatory. Do not silently install plugins without it.
+    shutil.copy2(exe_dir / "Ragexe.exe", target / name.name)
+    symbols = exe_dir / "Ragexe.pdb"
+    if symbols.exists():
+        shutil.copy2(symbols, target / name.with_suffix(".pdb").name)
 
 
 if __name__ == "__main__":

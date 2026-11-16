@@ -1,0 +1,16 @@
+{
+  "name": "CustomCaptchaDecomp",
+  "version": "1.0.0",
+  "description": "Raises the maximum zlib decompression buffer for captcha images (default 0x9AB0 = 39600 bytes). Increase it if captcha images fail to load because they exceed the default size. Configure in the manager or plugins\\CustomCaptchaDecomp.ini.",
+  "settings": {
+    "section": "CustomCaptchaDecomp",
+    "groups": [
+      {
+        "name": "",
+        "fields": [
+          {"id": "BufferSize", "label": "Max decompressed captcha size (bytes)", "type": "text", "default": "262144"}
+        ]
+      }
+    ]
+  }
+}
