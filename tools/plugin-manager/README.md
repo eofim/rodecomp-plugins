@@ -1,76 +1,77 @@
 # ro-plugins
 
-The plugin manager for a rodecomp client directory. It is one native binary that works as both a GUI and a CLI. It
-replaces `scripts/plugins.py`: the commands, output and exit codes are the same.
+The plugin manager for a rodecomp game folder: turn plugins on and off, change their settings, set up the game,
+and install an English translation. One program, with a window and a command line.
 
 ```sh
-cargo run --release -p ro-plugins                        # opens the window
-cargo run --release -p ro-plugins -- gui --client DIR    # the window, on another client
-cargo run --release -p ro-plugins -- list                # the CLI
-cargo test                                               # semver, resolver, status.txt, mutations
+cargo run --release -p ro-plugins                  # open the window
+cargo run --release -p ro-plugins -- list          # use the command line
+cargo test
 ```
 
-The release binary is `target/release/ro-plugins(.exe)`. Use the stable toolchain.
+The program is built to `target/release/ro-plugins.exe`.
 
-## Layout
+## Getting started
+
+1. Open the manager and pick your game's `.exe` with the game button at the top left.
+2. If it says **Plugins off**, click it and choose **Turn on plugins**. This keeps a copy of your original game
+   (`<Name>.original.exe`), so you can go back at any time from the gear menu.
+3. Pick a plugin on the left, switch it on, and adjust its settings on the right.
+4. Click **Run**. Changes apply the next time the game starts.
+
+The essential plugins (marked with a star) are turned on for you: they let the game connect to a private server.
+
+## Plugin statuses
+
+| Status | Meaning |
+| --- | --- |
+| Active | Loaded the last time the game ran. |
+| Ready | Will load the next time the game starts. |
+| Off | Turned off. |
+| Blocked | A plugin it needs is missing, off, or the wrong version. |
+| Failed to start / Failed to load | It failed the last time the game ran. |
+| Can't load | Its files are missing or invalid. |
+
+## Translation
+
+Click **EN** in the top bar to install a fan translation, by default llchrisll's
+[ROenglishRE](https://github.com/llchrisll/ROenglishRE) (about 70 MB). Close the game first.
+
+- **Update** replaces only what changed. **Remove** deletes the translation and puts back any of your files it
+  replaced. Your server settings (`clientinfo.xml`, `DATA.INI`) are never touched.
+- Under **Advanced** you can use another source laid out like ROenglishRE:
+  - a GitHub repository, as `https://github.com/owner/name.git`, at any version;
+  - a folder on your PC (e.g. `D:\ROenglishRE`), handy to test your own edits. Edit the files, then click
+    **Update**. Game messages come from `Tools/msgstringtable/msgstringtable.txt`.
+
+## Backing up and sharing your setup
+
+In the settings menu, **Export settings…** saves which plugins are on and the settings you changed to a small text
+file. **Import settings…** applies such a file: it shows what will change first, and leaves plugins and settings the
+file doesn't mention as they are. Plugins not installed here and settings that no longer exist are skipped.
+
+## Command line
+
+```
+ro-plugins list | info NAME | enable NAME | disable NAME
+           install [NAME...] | uninstall NAME | set NAME KEY VALUE | reset NAME KEY | export FILE | import FILE
+           setup | update | restore
+           translation install|update|remove|status|versions [--repo URL_OR_FOLDER] [--version recommended|latest|SHA]
+           [--exe FILE | --client DIR] [--build DIR] [--force]
+```
+
+- `--exe` points at the game, `--client` at its folder (default `C:/Games/Ragnarok`).
+- `--build` is where new plugins come from (default: the `build/` folder of this repository).
+- `set` takes a TOML value: `true`, `3`, `0.5`, `'"text"'`, `'["a.grf", "b.grf"]'`. `reset` restores the default.
+- `setup` turns plugins on for a game, `update` installs a newer build, `restore` puts the original game back.
+- Exit codes: `0` ok, `1` refused or failed, `2` bad usage, `3` the game is running.
+
+Nothing changes while the game is running from that folder. If the folder needs administrator rights, the manager
+asks for them once.
+
+## Code layout
 
 | Path | What |
 | --- | --- |
-| `crates/ro-plugins-core/` | Library with no UI. `semver` is a port of scripts/semver.py: versions, npm-style ranges, the `-0` floors. `manifest` parses `<Name>.plugin`, `disabled.txt` and `Plugins/<Name>/plugin.json`. `resolve` predicts states the way Host.cpp RoHost_Start does: missing, version mismatch, cycle, cascade, off, refused. `status` reads status.txt, checks its staleness and detects the game process (via `sysinfo`). `ops` has enable, disable, install and uninstall with the plugins.py rules. |
-| `crates/ro-plugins/` | The binary. `cli.rs` uses clap. `gui/` uses eframe/egui. `assets/` holds Inter (SIL OFL 1.1, `Inter-LICENSE.txt`), embedded with `include_bytes!`. |
-
-## CLI
-
-```
-ro-plugins list|info NAME|enable NAME|disable NAME|install [NAME...]|uninstall NAME [--client DIR] [--build DIR] [--force]
-```
-
-- `--client` defaults to `C:/Games/Ragnarok`.
-- `--build` takes `<repo>/build` or its `plugins/` directory. It defaults to the `build/` of the repository that
-  contains the exe or the working directory.
-- `--force` lets `install` go ahead despite unsatisfied dependencies, and makes `uninstall` remove the dependents
-  too.
-- Exit codes: `0` ok, `1` refused or failed, `2` usage, `3` the game is running from the client directory.
-
-The game counts as running when a process image is in the client directory and is either the exe named in
-status.txt or any `*.exe`. status.txt is stale in two cases:
-
-- a `.plugin`, a `.dll` or `disabled.txt` is newer than it, by mtime or creation time;
-- the recorded pid is gone, or is no longer that client's exe.
-
-## GUI
-
-- **Top bar:** the game folder (click it to choose another; the full path is in its tooltip), one state chip that
-  appears only when it matters (`Game running · changes locked`, or `Changes apply at the next game start`), the
-  Install button, and a gear menu with the game folder, the build output and Reload.
-- **Left:** a searchable plugin list. Each row shows a status dot, the name, the version and an enable switch, which
-  is locked while the game runs. Plugins with a problem are grouped at the top under "Needs attention".
-- **Right:** the selected plugin.
-  - One status in plain words, merged from the installed files and the last game run:
-
-    | Status | Meaning |
-    | --- | --- |
-    | Active | Loaded in the last game run, and the same version is still installed. |
-    | Ready | Resolves, but the game has not started since it was installed or turned on. |
-    | Off | Listed in `disabled.txt`. |
-    | Blocked | A requirement is missing, turned off, the wrong version, or in a loop. |
-    | Failed to start / Failed to load | The host recorded `failed-init` / `failed-load` in the last run. |
-    | Can't load | Its DLL is missing. |
-    | Not accepted | A DLL without a valid `.plugin` file. |
-  - The description, taken from `Plugins/<Name>/plugin.json`, and the Enabled switch.
-  - **Requires:** each dependency with its range written as `^1.0.0` or `~1.0.0` where it has that form, and either
-    the installed version with a check, or the problem with its fix (Install, Update, Turn on).
-  - **Used by:** the plugins that depend on it; hidden when there are none.
-  - **Technical details** (collapsed): what the host recorded, what the installed files resolve to, the files and
-    the raw manifest.
-- **Install:** a page listing every built plugin as New, Update, Downgrade or Reinstall, with the version change.
-  Dependencies that are installed automatically show as "also installs …"; incompatibilities are listed and need an
-  explicit "Install anyway".
-- **Uninstall:** asks for confirmation and lists the plugins that are uninstalled with it.
-- **Results:** each change reports in a toast; turning a plugin on or off offers Undo.
-- **Keys:** Up/Down move through the list, Space turns the selected plugin on or off, Ctrl+F searches, Esc backs
-  out.
-- **Refresh:** the window watches `plugins/` with `notify` and polls processes once a second. It repaints only when
-  something changes.
-- **Settings:** the game folder and build output persist in eframe storage. A `--client` or `--build` given on the
-  command line takes precedence.
+| `crates/ro-plugins-core/` | Everything except the UI: plugin files, settings, dependency checks, game setup, translation. |
+| `crates/ro-plugins/` | The program: `cli.rs` (command line) and `gui/` (window, egui). |

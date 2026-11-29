@@ -1,0 +1,26 @@
+name = "LiveResolution"
+category = "Window"
+version = "2.1.2"
+description = "Settings > Graphics: a new resolution or full screen on/off applies right away, without restarting the game or logging out. Changing the graphics API or graphics card still restarts. On by default."
+libs = ["user32.lib", "ddraw.lib"]
+
+[dependencies]
+WindowFrame = "^2.2.0"
+
+[settings.DragResize]
+type = "bool"
+label = "Resize by dragging the window edges"
+description = "In a window, drag an edge or corner to resize the game; \"Window shape when dragging\" decides whether it keeps its proportions. Needs WindowFrame's \"Resizable frame with system menu\"."
+default = false
+
+[settings.DragShape]
+type = "enum"
+label = "Window shape when dragging"
+description = "With \"Resize by dragging the window edges\" on: whether the window keeps its proportions. The window is never made shorter than the game accepts at its next start."
+values = ["KeepRatio", "Corners", "Free"]
+default = "Corners"
+
+[settings.DragShape.choices]
+KeepRatio = { label = "Keep proportions", description = "Edges and corners keep the current proportions; maximize gives the largest window of them." }
+Corners = { label = "Corners keep proportions", description = "Corners keep the current proportions, edges change only width or height." }
+Free = { label = "Free", description = "Any width and height; maximize fills the screen." }

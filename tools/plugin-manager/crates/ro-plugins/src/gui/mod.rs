@@ -1,13 +1,15 @@
-//! The window: a quiet top bar (game folder, one state chip, install, settings), the plugin list on the left and the
+//! The window: a quiet top bar (game exe, one state chip, run, install, settings), the plugin list on the left and the
 //! selected plugin on the right. Each plugin shows one status in plain words; what the host recorded and the raw
 //! files sit under "Technical details". Changes go through the same core rules as the CLI. It repaints only on
 //! input, file events and process changes.
 
 mod model;
+mod search;
 mod theme;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -15,20 +17,36 @@ use eframe::egui::{
     ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
 use egui_phosphor::regular as icon;
-use ro_plugins_core::manifest::{self, PluginJson};
+use ro_plugins_core::manifest;
+use ro_plugins_core::settings::{self, Choice, Element, Kind, PathKind, Setting, Value, display_order};
+use ro_plugins_core::exe::{ExeKind, exe_kind};
 use ro_plugins_core::ops::{Change, Client, EXIT_RUNNING, Outcome};
+use ro_plugins_core::profile::{self, ImportPlan};
+use ro_plugins_core::setup::{self as exe_setup, PluginSet};
 use ro_plugins_core::resolve::{self, State};
-use ro_plugins_core::status::Processes;
+use ro_plugins_core::status::{self, Processes};
+use ro_plugins_core::translation::{self, Commit, Installed, Mode, Progress, Repository, Version};
 
+use crate::elevate::{self, Op};
 use crate::paths;
-use model::{BuildListing, FileWatch, GameState, Health, ProcessWatch, Snapshot, Tone};
+use model::{BuildListing, Failure, FileWatch, GameState, Health, ProcessWatch, Snapshot, Tone};
+use search::{Hit, Listing};
 
+/// The client folder; kept so a folder without a known exe still opens (the window then asks for the exe).
 const KEY_CLIENT: &str = "client";
+/// The chosen game exe; the client folder is its parent.
+const KEY_CLIENT_EXE: &str = "client_exe";
 const KEY_BUILD: &str = "build";
 const LIST_WIDTH: f32 = 288.0;
+const KEY_SHOW: &str = "show";
+/// The game folders whose recommended plugins were already turned on, one per line.
+const KEY_SEEN: &str = "seen_clients";
+/// How long the inline "Saved" tick stays, the last part of it fading.
+const SAVED_FOR: Duration = Duration::from_millis(1500);
 const CONTENT_WIDTH: f32 = 720.0;
 
-pub fn run(client: Option<PathBuf>, build: Option<PathBuf>) -> Result<(), String> {
+/// `exe` (from `--exe`) and `client` (from `--client`) are exclusive; either wins over the stored settings.
+pub fn run(client: Option<PathBuf>, exe: Option<PathBuf>, build: Option<PathBuf>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RO Plugins")
@@ -44,11 +62,31 @@ pub fn run(client: Option<PathBuf>, build: Option<PathBuf>) -> Result<(), String
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
             let stored = |key| cc.storage.and_then(|s| s.get_string(key)).filter(|s| !s.is_empty()).map(PathBuf::from);
-            // A path on the command line wins over the stored setting, which wins over the defaults.
             let absolute = |p: PathBuf| if p.as_os_str().is_empty() { p } else { std::path::absolute(&p).unwrap_or(p) };
-            let client = absolute(client.or_else(|| stored(KEY_CLIENT)).or_else(paths::default_client).unwrap_or_default());
-            let build = absolute(build.or_else(|| stored(KEY_BUILD)).or_else(paths::default_build).unwrap_or_default());
-            Ok(Box::new(App::new(cc.egui_ctx.clone(), client, build)))
+            // A path on the command line wins over the stored setting, which wins over the defaults. A folder without
+            // a stored exe (the old setting, --client, the default) gets the exe status.txt names or Ragexe.exe, if
+            // present; otherwise the exe stays unset and the window asks for it.
+            let stored_exe = stored(KEY_CLIENT_EXE).map(absolute);
+            let (client, exe) = match exe.map(absolute) {
+                Some(exe) => (model::client_of(&exe), exe),
+                None => {
+                    let client = client.or_else(|| stored_exe.as_deref().map(model::client_of)).or_else(|| stored(KEY_CLIENT));
+                    let client = absolute(client.or_else(paths::default_client).unwrap_or_default());
+                    let same = |exe: &PathBuf| status::comparable(&model::client_of(exe)) == status::comparable(&client);
+                    let exe = stored_exe.filter(same).or_else(|| paths::exe_in(&client)).unwrap_or_default();
+                    (client, exe)
+                }
+            };
+            let release = paths::default_build().filter(|dir| dir.ends_with(paths::RELEASE_BUILD));
+            // A stored folder that is gone (a deleted or moved release) falls back to the defaults instead of failing.
+            let stored_build = stored(KEY_BUILD).filter(|dir| dir.is_dir());
+            let build = absolute(build.or(release).or(stored_build).or_else(paths::default_build).unwrap_or_default());
+            let text = |key| cc.storage.and_then(|s| s.get_string(key)).unwrap_or_default();
+            let mut app = App::new(cc.egui_ctx.clone(), client, exe, build);
+            app.show = Show::from_key(&text(KEY_SHOW));
+            app.seen = text(KEY_SEEN).lines().filter(|line| !line.is_empty()).map(str::to_owned).collect();
+            app.first_open();
+            Ok(Box::new(app))
         }),
     )
     .map_err(|error| error.to_string())
@@ -64,9 +102,54 @@ enum Page {
     Install(InstallForm),
 }
 
+/// The plugin list's view: every plugin, the ones turned on, or the recommended ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Show {
+    All,
+    On,
+    Recommended,
+}
+
+impl Show {
+    fn key(self) -> &'static str {
+        match self {
+            Show::All => "all",
+            Show::On => "on",
+            Show::Recommended => "recommended",
+        }
+    }
+
+    fn from_key(key: &str) -> Show {
+        match key {
+            "on" => Show::On,
+            "recommended" => Show::Recommended,
+            _ => Show::All,
+        }
+    }
+}
+
 struct UninstallDialog {
     name: String,
     dependents: Vec<String>,
+}
+
+/// The preview of an import: what the file changes here, applied with one click.
+struct ImportDialog {
+    file: PathBuf,
+    plan: ImportPlan,
+}
+
+/// The confirmation of setup, update or restore.
+struct SetupDialog {
+    op: Op,
+}
+
+/// The chosen exe: whether it loads plugins, its backup, and why it should be updated from the build output.
+#[derive(Default)]
+struct ExeInfo {
+    kind: Option<ExeKind>,
+    backup: Option<PathBuf>,
+    update: Option<String>,
 }
 
 struct Toast {
@@ -75,6 +158,85 @@ struct Toast {
     /// disabled.txt as it was before the change.
     undo: Option<Vec<String>>,
     until: Instant,
+}
+
+/// What the last save of one row did: the plugin's switch (`key` None) or one setting.
+struct Feedback {
+    error: Option<String>,
+    at: Instant,
+}
+
+type RowId = (String, Option<String>);
+
+/// A long operation running off the UI thread; the window shows a modal until it ends.
+struct Job {
+    title: String,
+    kind: JobKind,
+    /// Set by the worker: Ok, or the error as a sentence.
+    result: Arc<Mutex<Option<Result<(), String>>>>,
+}
+
+enum JobKind {
+    /// The plugins asked for and how many the plan installs.
+    Install(Vec<String>, usize),
+    Setup(Op),
+    /// Install/update (Some) or remove (None) of the translation: its progress and report, filled by the worker.
+    Translation(Option<Mode>, Arc<Mutex<Progress>>, Arc<Mutex<Vec<String>>>),
+}
+
+/// The translation of the open client: what translation.state says, the commit its version stands for on GitHub, and
+/// the chosen repository's recent commits for the version picker, asked on worker threads (None until they answer,
+/// and on a network failure, which `fetch_error` then says).
+#[derive(Default)]
+struct TranslationInfo {
+    installed: Option<Installed>,
+    wanted: Arc<Mutex<Option<String>>>,
+    commits: Arc<Mutex<Option<Vec<Commit>>>>,
+    fetch_error: Arc<Mutex<Option<String>>>,
+    /// The repository field of the dialog, as typed, and the repository the commit list was asked for.
+    repository_text: String,
+    fetched_for: Option<Repository>,
+    /// The version picked in the dialog.
+    choice: Version,
+    /// The client the check was started for.
+    checked: PathBuf,
+}
+
+impl TranslationInfo {
+    fn update_available(&self) -> bool {
+        let wanted = self.wanted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        matches!((&self.installed, wanted.as_deref()), (Some(installed), Some(wanted)) if installed.commit != wanted)
+    }
+
+    /// The repository the dialog's field names, if it is one.
+    fn repository(&self) -> Result<Repository, String> {
+        Repository::parse(&self.repository_text)
+    }
+
+    /// Asks GitHub in the background for `repository`'s recent commits (replacing the list), and with `version`, the
+    /// commit it stands for (the chip's update check).
+    fn fetch(&mut self, ctx: &egui::Context, repository: Repository, version: Option<Version>) {
+        self.fetched_for = Some(repository.clone());
+        let (wanted, commits, error) = (self.wanted.clone(), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        self.commits = commits.clone();
+        self.fetch_error = error.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(version) = version {
+                if let Ok(commit) = translation::commit_for(&repository, &version) {
+                    *wanted.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(commit);
+                }
+            }
+            // A folder has no versions: only its fingerprint, for the update check.
+            if !repository.is_folder() {
+                match translation::recent_commits(&repository, 30) {
+                    Ok(list) => *commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(list),
+                    Err(why) => *error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(why),
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
 }
 
 enum Action {
@@ -87,18 +249,37 @@ enum Action {
     AskUninstall(String),
     Uninstall(String),
     OpenFolder(PathBuf),
-    PickClient,
+    PickExe,
+    Run,
     PickBuild,
     Reload,
+    AskSetup(Op),
+    RunSetup(Op),
+    AskTranslation,
+    /// Install/update (Some, with the repository and version) or remove (None) the translation.
+    RunTranslation(Option<(Mode, Repository, Version)>),
+    /// Writes a setting's value (`None`: back to the default).
+    SetValue(String, String, Option<Value>),
+    /// Picks a path for a setting; with an index, for that list element (one past the end adds one).
+    PickPath(String, String, Option<usize>),
+    /// Saves the settings file (a save dialog first).
+    ExportSettings,
+    /// Reads a settings file (an open dialog first) and shows what importing it changes.
+    AskImport,
+    ImportSettings,
 }
 
 struct App {
     ctx: egui::Context,
+    /// The client folder: the exe's folder, or a folder whose exe is not chosen yet.
     client: PathBuf,
+    /// The chosen game exe; empty when none is chosen.
+    exe: PathBuf,
     build: PathBuf,
     snapshot: Option<Snapshot>,
     build_listing: Option<BuildListing>,
-    descriptions: BTreeMap<String, PluginJson>,
+    /// Setting values being edited and not written yet, by (plugin, key).
+    drafts: BTreeMap<(String, String), Value>,
     game: GameState,
     processes: ProcessWatch,
     files: FileWatch,
@@ -106,8 +287,27 @@ struct App {
     selected: Option<String>,
     search: String,
     focus_search: bool,
+    /// Expanded categories of the plugin list, by title; all collapsed at start-up.
+    expanded: BTreeSet<String>,
+    /// Which plugins the list shows (plugins that need attention always show).
+    show: Show,
+    /// Game folders already opened once: their recommended plugins are not turned on again.
+    seen: BTreeSet<String>,
+    /// The inline result of the last save of each row.
+    feedback: BTreeMap<RowId, Feedback>,
+    /// The failures the banner was dismissed for; it comes back when they change.
+    dismissed: Option<Vec<Failure>>,
+    job: Option<Job>,
     page: Page,
     uninstall: Option<UninstallDialog>,
+    setup: Option<SetupDialog>,
+    translation_dialog: bool,
+    import: Option<ImportDialog>,
+    /// Whether the game's folder needs administrator rights, probed once when a setup or translation dialog opens:
+    /// the probe writes a file in plugins\, which the watcher sees, so probing per frame reloaded the list every frame.
+    needs_elevation: bool,
+    translation: TranslationInfo,
+    exe_info: ExeInfo,
     actions: Vec<Action>,
 }
 
@@ -117,6 +317,35 @@ fn search_id() -> Id {
 
 fn folder_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+/// How many `*.exe` files a folder holds.
+fn exe_count(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) && entry.path().is_file())
+        .count()
+}
+
+/// Starts the game detached: its own folder as working directory, no console, no inherited std handles, not waited
+/// for.
+fn launch(exe: &Path) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(exe);
+    command
+        .current_dir(model::client_of(exe))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // winbase.h: no console for the game, and Ctrl+C in a parent console does not reach it.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    command.spawn().map(drop)
 }
 
 /// `first, second and third`.
@@ -139,18 +368,24 @@ fn sentence(message: &str) -> String {
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
+/// A core refusal for the window: the running game in plain words, anything else as a sentence.
+fn refusal(refused: &ro_plugins_core::ops::Refused) -> String {
+    if refused.code == EXIT_RUNNING { "Close the game first: plugins can't change while it runs.".to_owned() } else { sentence(&refused.message) }
+}
+
 impl App {
-    fn new(ctx: egui::Context, client: PathBuf, build: PathBuf) -> App {
-        let processes = ProcessWatch::start(ctx.clone(), client.clone());
+    fn new(ctx: egui::Context, client: PathBuf, exe: PathBuf, build: PathBuf) -> App {
+        let processes = ProcessWatch::start(ctx.clone(), client.clone(), exe.clone());
         let build_plugins = paths::build_plugins(&build);
         let files = FileWatch::start(ctx.clone(), &client, Some(&build_plugins));
         let mut app = App {
             ctx,
             client,
+            exe,
             build,
             snapshot: None,
             build_listing: None,
-            descriptions: model::descriptions(paths::plugin_sources().as_deref()),
+            drafts: BTreeMap::new(),
             game: processes.state(),
             processes,
             files,
@@ -158,8 +393,20 @@ impl App {
             selected: None,
             search: String::new(),
             focus_search: false,
+            expanded: BTreeSet::new(),
+            show: Show::All,
+            seen: BTreeSet::new(),
+            feedback: BTreeMap::new(),
+            dismissed: None,
+            job: None,
             page: Page::Plugins,
             uninstall: None,
+            import: None,
+            setup: None,
+            translation_dialog: false,
+            needs_elevation: false,
+            translation: TranslationInfo::default(),
+            exe_info: ExeInfo::default(),
             actions: Vec::new(),
         };
         app.reload();
@@ -174,8 +421,32 @@ impl App {
         !self.game.running.is_empty()
     }
 
+    /// The exe is known to have no plugin loader: switches, settings and Run wait for setup.
+    fn no_loader(&self) -> bool {
+        matches!(self.exe_info.kind, Some(ExeKind::NoLoader))
+    }
+
+    /// Changes are locked: the game runs, or the exe can't load plugins yet.
+    fn locked(&self) -> bool {
+        self.running() || self.no_loader()
+    }
+
+    fn read_exe_info(&self) -> ExeInfo {
+        if self.exe.as_os_str().is_empty() || !self.exe.is_file() {
+            return ExeInfo::default();
+        }
+        let kind = exe_kind(&self.exe);
+        let backup = Some(exe_setup::backup_of(&self.exe)).filter(|path| path.is_file());
+        let update = match (&kind, PluginSet::find(&self.build), &self.snapshot) {
+            (ExeKind::PluginBuild, Ok(set), Some(snapshot)) => exe_setup::update_reason(&self.exe, &set, &snapshot.status),
+            _ => None,
+        };
+        ExeInfo { kind: Some(kind), backup, update }
+    }
+
     fn reload(&mut self) {
         self.snapshot = self.client_ok().then(|| Snapshot::read(&self.client, self.game.recorded_image.as_deref()));
+        self.exe_info = self.read_exe_info();
         let installed = self.snapshot.as_ref().map(|s| s.found.clone()).unwrap_or_default();
         let build_plugins = paths::build_plugins(&self.build);
         self.build_listing =
@@ -185,19 +456,76 @@ impl App {
                 self.selected = None;
             }
         }
-        if self.selected.is_none() {
-            self.selected = self.visible().into_iter().flatten().next();
-        }
+        self.read_translation();
     }
 
-    fn set_client(&mut self, client: PathBuf) {
-        self.client = client;
+    /// Reads translation.state; the first time a client is seen, asks GitHub in the background for the commit the
+    /// installed version stands for and the recent commits of its repository (silent on failure: the chip then just
+    /// shows what is installed).
+    fn read_translation(&mut self) {
+        self.translation.installed = self.snapshot.as_ref().and_then(|s| Installed::read(&s.client.plugins).ok().flatten());
+        if !self.client_ok() || self.translation.checked == self.client {
+            return;
+        }
+        self.translation.checked = self.client.clone();
+        let (repository, version) = match &self.translation.installed {
+            Some(installed) => (installed.repository.clone(), installed.version.clone()),
+            None => (Repository::default(), Version::Pinned(translation::RECOMMENDED.to_owned())),
+        };
+        self.translation.repository_text = repository.git_url();
+        self.translation.choice = version.clone();
+        self.translation.wanted = Arc::new(Mutex::new(None));
+        let ctx = self.ctx.clone();
+        self.translation.fetch(&ctx, repository, Some(version));
+    }
+
+    /// Selects a plugin and expands its category, so the selection is always visible.
+    fn select(&mut self, name: String) {
+        if let Some(category) = self.snapshot.as_ref().and_then(|s| s.found.get(&name)).map(|m| m.category.clone()) {
+            self.expanded.insert(category);
+        }
+        self.selected = Some(name);
+    }
+
+    fn set_exe(&mut self, exe: PathBuf) {
+        self.client = model::client_of(&exe);
+        self.exe = exe;
         self.selected = None;
         self.page = Page::Plugins;
-        self.processes.set_client(self.client.clone());
+        self.processes.set_target(self.client.clone(), self.exe.clone());
         self.game = self.processes.state();
         self.files = FileWatch::start(self.ctx.clone(), &self.client, Some(&paths::build_plugins(&self.build)));
         self.reload();
+        self.first_open();
+    }
+
+    /// The first time a game folder that loads plugins is opened: every recommended plugin is turned on, with its
+    /// dependencies, and the toast offers Undo. Later opens leave the user's switches alone. A folder whose exe can't
+    /// load plugins yet, or whose game is running, waits for a later open.
+    fn first_open(&mut self) {
+        let key = self.client.to_string_lossy().to_lowercase();
+        if key.is_empty() || self.seen.contains(&key) || self.running() || !matches!(self.exe_info.kind, Some(ExeKind::PluginBuild)) {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else { return };
+        let before = snapshot.disabled.clone();
+        let off: Vec<String> = snapshot.recommended.iter().filter(|name| snapshot.is_off(name)).cloned().collect();
+        self.seen.insert(key);
+        if off.is_empty() {
+            return;
+        }
+        let mut failed = None;
+        for name in &off {
+            if let Err(refused) = self.run_op(|client, processes, out| client.enable(name, processes, out)) {
+                failed = Some(refused);
+                break;
+            }
+        }
+        self.reload();
+        match failed {
+            None => self.notify(Tone::Good, format!("Recommended plugins turned on: {}", list(&off)), Some(before)),
+            Some(why) => self.notify(Tone::Bad, format!("Could not turn on the recommended plugins: {why}"), Some(before)),
+        }
     }
 
     fn set_build(&mut self, build: PathBuf) {
@@ -206,17 +534,35 @@ impl App {
         self.reload();
     }
 
-    /// The list as shown: plugins that need attention first, then the rest, both filtered by the search.
-    fn visible(&self) -> [Vec<String>; 2] {
-        let Some(snapshot) = &self.snapshot else { return [Vec::new(), Vec::new()] };
-        let needle = self.search.trim().to_lowercase();
-        let (attention, rest) = snapshot
-            .names
-            .iter()
-            .filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
-            .cloned()
-            .partition(|name| snapshot.health[name].needs_attention());
-        [attention, rest]
+    /// The list as shown: plugins that need attention first, then the category tree, filtered by the search and the
+    /// All / On / Recommended switch.
+    fn visible(&self) -> Listing {
+        let Some(snapshot) = &self.snapshot else { return Listing::default() };
+        Listing::build(
+            &self.search,
+            &snapshot.names,
+            |name| snapshot.health[name].needs_attention(),
+            |name| match self.show {
+                Show::All => true,
+                Show::On => snapshot.found.contains_key(name) && !snapshot.is_off(name),
+                Show::Recommended => snapshot.is_recommended(name),
+            },
+            |name| snapshot.found.get(name).map(|manifest| (manifest.category.as_str(), manifest.description.as_str())),
+        )
+    }
+
+    /// Whether a category shows its plugins: always while searching, else when expanded.
+    fn is_open(&self, title: &str) -> bool {
+        !self.search.trim().is_empty() || self.expanded.contains(title)
+    }
+
+    /// The shown rows in order, for selection and the keyboard.
+    fn visible_order(&self) -> Vec<String> {
+        self.visible().order(|group| self.is_open(group.title()))
+    }
+
+    fn saved(&mut self, row: RowId, result: &Result<(), String>) {
+        self.feedback.insert(row, Feedback { error: result.clone().err(), at: Instant::now() });
     }
 
     fn notify(&mut self, tone: Tone, text: impl Into<String>, undo: Option<Vec<String>>) {
@@ -226,7 +572,7 @@ impl App {
 
     /// Runs a core operation against a fresh process table and reloads; a refusal comes back as a sentence.
     fn run_op(&mut self, op: impl FnOnce(&Client, &Processes, &mut Vec<String>) -> Outcome) -> Result<(), String> {
-        let Some(snapshot) = &self.snapshot else { return Err("Choose a game folder first.".to_owned()) };
+        let Some(snapshot) = &self.snapshot else { return Err("Choose the game executable first.".to_owned()) };
         let client = snapshot.client.clone();
         let mut out = Vec::new();
         let outcome = {
@@ -234,13 +580,7 @@ impl App {
             op(&client, &processes, &mut out)
         };
         self.reload();
-        outcome.map(drop).map_err(|refused| {
-            if refused.code == EXIT_RUNNING {
-                "Close the game first: plugins can't change while it runs.".to_owned()
-            } else {
-                sentence(&refused.message)
-            }
-        })
+        outcome.map(drop).map_err(|refused| refusal(&refused))
     }
 
     fn set_off(&mut self, name: String, off: bool) {
@@ -255,16 +595,123 @@ impl App {
             if also.is_empty() { format!("{name} turned on") } else { format!("{name} turned on, along with {}", list(&also)) }
         };
         let result = self.run_op(|client, processes, out| if off { client.disable(&name, processes, out) } else { client.enable(&name, processes, out) });
-        match result {
-            Ok(()) => self.notify(Tone::Good, text, Some(before)),
-            Err(error) => self.notify(Tone::Bad, error, None),
+        self.saved((name.clone(), None), &result);
+        if result.is_ok() {
+            self.notify(Tone::Good, text, Some(before));
         }
+    }
+
+    /// Writes a setting; the row shows "Saved" or the error inline.
+    fn set_value(&mut self, name: String, key: String, value: Option<Value>) {
+        let item = value.as_ref().map(|value| toml_edit::Item::Value(value.to_toml()));
+        let result = self.run_op(|client, processes, out| client.set_value(&name, &key, item.as_ref(), processes, out));
+        self.saved((name, Some(key)), &result);
+    }
+
+    /// Starts a long operation on a worker thread; `work` returns Ok or the error as a sentence.
+    fn start_job(&mut self, title: String, kind: JobKind, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        let result = Arc::new(Mutex::new(None));
+        let (slot, ctx) = (result.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let outcome = work();
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+            ctx.request_repaint();
+        });
+        self.job = Some(Job { title, kind, result });
+    }
+
+    /// Ends the running job once its worker is done: reload and report.
+    fn finish_job(&mut self) {
+        let Some(job) = &self.job else { return };
+        let Some(outcome) = job.result.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() else { return };
+        let Some(job) = self.job.take() else { return };
+        self.reload();
+        match (job.kind, outcome) {
+            (_, Err(error)) => self.notify(Tone::Bad, error, None),
+            (JobKind::Install(names, planned), Ok(())) => {
+                self.page = Page::Plugins;
+                if let Some(first) = names.first() {
+                    self.select(first.clone());
+                }
+                let text = if planned == 1 { format!("{} installed", names[0]) } else { format!("{} installed", plugins(planned)) };
+                self.notify(Tone::Good, text, None);
+            }
+            (JobKind::Setup(op), Ok(())) => {
+                let text = match op {
+                    Op::Setup => format!("Plugins are on for {}", folder_name(&self.exe)),
+                    Op::Update => "Plugins updated".to_owned(),
+                    Op::Restore => format!("{} is the original game again", folder_name(&self.exe)),
+                };
+                self.notify(Tone::Good, text, None);
+                self.first_open();
+            }
+            (JobKind::Translation(mode, _, report), Ok(())) => {
+                let report = report.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                self.notify(Tone::Good, translation_summary(mode, &report), None);
+            }
+        }
+    }
+
+    /// Install, update or remove the translation on a worker thread, with download and extraction progress.
+    fn run_translation(&mut self, request: Option<(Mode, Repository, Version)>) {
+        if self.running() {
+            return self.notify(Tone::Bad, "Close the game first: plugins can't change while it runs.", None);
+        }
+        let Some(snapshot) = &self.snapshot else { return };
+        let client = snapshot.client.clone();
+        let (progress, report) = (Arc::new(Mutex::new(Progress::default())), Arc::new(Mutex::new(Vec::new())));
+        let (shared, lines, ctx) = (progress.clone(), report.clone(), self.ctx.clone());
+        let mode = request.as_ref().map(|(mode, _, _)| *mode);
+        let title = match mode {
+            Some(_) if self.translation.installed.is_some() => "Updating the translation…",
+            Some(_) => "Installing the translation…",
+            None => "Removing the translation…",
+        };
+        self.start_job(title.to_owned(), JobKind::Translation(mode, progress, report), move || {
+            let processes = Processes::new();
+            let mut out = Vec::new();
+            let mut on_progress = |state: Progress| {
+                *shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+                ctx.request_repaint();
+            };
+            let outcome = match request {
+                Some((mode, repository, version)) => {
+                    translation::sync(&client, mode, Some(repository), Some(version), &processes, &mut on_progress, &mut out)
+                }
+                None => translation::remove(&client, &processes, &mut out),
+            };
+            *lines.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = out;
+            outcome.map(drop).map_err(|refused| refusal(&refused))
+        });
+    }
+
+    fn pick_path(&mut self, name: String, key: String, element: Option<usize>) {
+        let Some(setting) = self.snapshot.as_ref().and_then(|s| s.found.get(&name)).and_then(|m| m.setting(&key)).cloned() else { return };
+        let kind = match &setting.kind {
+            Kind::Path(kind) | Kind::List(Element::Path(kind)) => kind,
+            _ => return,
+        };
+        let Some(picked) = pick(kind, &self.client, &setting.label) else { return };
+        let picked = Value::Str(settings::client_relative(&self.client, &picked));
+        let id = (name.clone(), key.clone());
+        let value = match (element, self.drafts.remove(&id).unwrap_or_else(|| setting.current().clone())) {
+            (Some(index), Value::List(mut items)) => {
+                if index < items.len() {
+                    items[index] = picked;
+                } else {
+                    items.push(picked);
+                }
+                Value::List(items)
+            }
+            _ => picked,
+        };
+        self.set_value(name, key, Some(value));
     }
 
     fn apply(&mut self, action: Action) {
         match action {
             Action::Select(name) => {
-                self.selected = Some(name);
+                self.select(name);
                 self.page = Page::Plugins;
             }
             Action::SetOff(name, off) => self.set_off(name, off),
@@ -294,17 +741,16 @@ impl App {
                 self.page = Page::Install(InstallForm { checked, force: false });
             }
             Action::Install(names, force) => {
+                let Some(snapshot) = &self.snapshot else { return };
                 let source = paths::build_plugins(&self.build);
-                let planned = self.snapshot.as_ref().and_then(|s| s.client.plan_install(&source, &names).ok()).map_or(names.len(), |plan| plan.items.len());
-                match self.run_op(|client, processes, out| client.install(&source, &names, force, processes, out)) {
-                    Ok(()) => {
-                        self.page = Page::Plugins;
-                        self.selected = names.first().cloned();
-                        let text = if planned == 1 { format!("{} installed", names[0]) } else { format!("{} installed", plugins(planned)) };
-                        self.notify(Tone::Good, text, None);
-                    }
-                    Err(error) => self.notify(Tone::Bad, error, None),
-                }
+                let client = snapshot.client.clone();
+                let planned = client.plan_install(&source, &names).ok().map_or(names.len(), |plan| plan.items.len());
+                let title = if planned == 1 { format!("Installing {}…", names[0]) } else { format!("Installing {}…", plugins(planned)) };
+                let wanted = names.clone();
+                self.start_job(title, JobKind::Install(names, planned), move || {
+                    let processes = Processes::new();
+                    client.install(&source, &wanted, force, &processes, &mut Vec::new()).map(drop).map_err(|refused| refusal(&refused))
+                });
             }
             Action::AskUninstall(name) => {
                 let dependents = self.snapshot.as_ref().map(|s| s.dependents(&name)).unwrap_or_default();
@@ -323,14 +769,22 @@ impl App {
                     self.notify(Tone::Bad, format!("Could not open the folder: {error}"), None);
                 }
             }
-            Action::PickClient => {
-                let mut dialog = rfd::FileDialog::new().set_title("Choose the game folder (the one holding the exe)");
+            Action::PickExe => {
+                let mut dialog = rfd::FileDialog::new().set_title("Choose the game executable").add_filter("Game executable", &["exe"]);
                 if self.client.is_dir() {
                     dialog = dialog.set_directory(&self.client);
                 }
-                if let Some(dir) = dialog.pick_folder() {
-                    self.set_client(dir);
+                if let Some(exe) = dialog.pick_file() {
+                    self.set_exe(exe);
                 }
+            }
+            Action::Run => {
+                if let Err(error) = launch(&self.exe) {
+                    self.notify(Tone::Bad, format!("Could not start {}: {error}", folder_name(&self.exe)), None);
+                }
+                // Show it as running without waiting for the next poll.
+                self.processes.set_target(self.client.clone(), self.exe.clone());
+                self.game = self.processes.state();
             }
             Action::PickBuild => {
                 let mut dialog = rfd::FileDialog::new().set_title("Choose the build output (build/ or build/plugins)");
@@ -341,16 +795,28 @@ impl App {
                     self.set_build(dir);
                 }
             }
-            Action::Reload => {
-                self.descriptions = model::descriptions(paths::plugin_sources().as_deref());
-                self.reload();
+            Action::Reload => self.reload(),
+            Action::AskSetup(op) => {
+                self.needs_elevation = exe_setup::needs_elevation(&self.exe);
+                self.setup = Some(SetupDialog { op });
             }
+            Action::RunSetup(op) => self.run_setup(op),
+            Action::AskTranslation => {
+                self.needs_elevation = exe_setup::needs_elevation(&self.exe);
+                self.translation_dialog = true;
+            }
+            Action::RunTranslation(mode) => self.run_translation(mode),
+            Action::SetValue(name, key, value) => self.set_value(name, key, value),
+            Action::PickPath(name, key, index) => self.pick_path(name, key, index),
+            Action::ExportSettings => self.export_settings(),
+            Action::AskImport => self.ask_import(),
+            Action::ImportSettings => self.import_settings(),
         }
     }
 
     /// Up/Down move through the list, Space toggles, Ctrl+F searches, Esc backs out.
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.uninstall.is_some() {
+        if self.uninstall.is_some() || self.setup.is_some() || self.translation_dialog {
             return;
         }
         let typing = ctx.memory(|memory| memory.focused() == Some(search_id()));
@@ -373,7 +839,7 @@ impl App {
         let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
         let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
         if down != up {
-            let names: Vec<String> = self.visible().into_iter().flatten().collect();
+            let names = self.visible_order();
             if !names.is_empty() {
                 let current = self.selected.as_ref().and_then(|selected| names.iter().position(|name| name == selected));
                 let next = match (current, down) {
@@ -384,7 +850,7 @@ impl App {
                 self.selected = Some(names[next].clone());
             }
         }
-        if !typing && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
+        if !typing && !self.locked() && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
             if let (Some(snapshot), Some(name)) = (&self.snapshot, &self.selected) {
                 if snapshot.found.contains_key(name) {
                     self.actions.push(Action::SetOff(name.clone(), !snapshot.is_off(name)));
@@ -402,43 +868,37 @@ impl App {
             ui.label(RichText::new("Plugins").font(FontId::new(14.5, theme::semibold())).color(theme::TEXT));
             ui.add_space(12.0);
 
-            let text = if self.client.as_os_str().is_empty() {
-                RichText::new(format!("{}  Choose game folder", icon::FOLDER)).color(theme::ACCENT)
-            } else {
-                RichText::new(format!("{}  {}  {}", icon::FOLDER, folder_name(&self.client), icon::CARET_DOWN)).color(theme::SOFT)
-            };
-            let button = egui::Button::new(text).fill(theme::SURFACE).corner_radius(CornerRadius::same(8));
-            let response = ui.add(button).on_hover_cursor(CursorIcon::PointingHand);
-            let response = if self.client.as_os_str().is_empty() {
-                response.on_hover_text("The folder that holds the game exe and its plugins folder")
-            } else {
-                response.on_hover_text(format!("{}\nClick to choose another game folder", self.client.display()))
-            };
-            if response.clicked() {
-                self.actions.push(Action::PickClient);
-            }
-
+            self.exe_selector(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 self.settings_menu(ui);
+                if matches!(self.page, Page::Plugins) && self.snapshot.is_some() && self.translation_button(ui) {
+                    self.actions.push(Action::AskTranslation);
+                }
+                self.run_button(ui);
                 let Some(snapshot) = &self.snapshot else { return };
+                // Changes made while the game runs reach it only at the next start.
+                let changes = &snapshot.pending_changes;
+                if !self.game.running.is_empty() && !changes.is_empty() {
+                    let text = if changes.len() == 1 { "1 change · restart to apply".to_owned() } else { format!("{} changes · restart to apply", changes.len()) };
+                    theme::chip(ui, &format!("{}  {text}", icon::ARROWS_CLOCKWISE), theme::BLUE).on_hover_ui(|ui| {
+                        ui.label("Changed since the game started:");
+                        for change in changes {
+                            ui.label(RichText::new(format!("•  {change}")).color(theme::SOFT));
+                        }
+                    });
+                }
                 if matches!(self.page, Page::Plugins) {
-                    let button = theme::primary(format!("{}  Install", icon::PLUS));
-                    if ui.add(button).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Install plugins from the build output").clicked() {
+                    let button = theme::secondary(format!("{}  Install", icon::PLUS));
+                    if ui.add(button).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Add or update plugins in this game").clicked() {
                         self.actions.push(Action::OpenInstall(None));
                     }
                 }
-                // One state at a time, and only when it matters.
-                let chip = if let Some(process) = self.game.running.first() {
-                    Some((format!("{}  Game running · changes locked", icon::LOCK_SIMPLE), theme::AMBER, format!("{} is running (pid {})", process.name(), process.pid)))
-                } else if snapshot.pending() > 0 {
-                    Some(("Changes apply at the next game start".to_owned(), theme::BLUE, "The game has not started since these plugins changed.".to_owned()))
-                } else {
-                    None
-                };
-                if let Some((text, color, hint)) = chip {
-                    theme::chip(ui, &text, color).on_hover_ui(|ui| {
-                        ui.label(hint);
+                // Only the lock needs saying: it explains why the switches are disabled. Short, so the right side fits
+                // beside the game and English chips at the window's default width.
+                if let Some(process) = self.game.running.first() {
+                    theme::chip(ui, &format!("{}  Locked", icon::LOCK_SIMPLE), theme::AMBER).on_hover_ui(|ui| {
+                        ui.label(format!("{} is running (pid {}): changes are locked until it closes", process.name(), process.pid));
                         for note in &snapshot.freshness.notes {
                             ui.label(RichText::new(note).size(12.0).color(theme::MUTED));
                         }
@@ -448,39 +908,165 @@ impl App {
         });
     }
 
+    /// `Ragexe.exe — fullclient` opens the file dialog to choose another game; beside it, the game's state as a chip
+    /// that is itself the action when there is one: `Update available` opens the update dialog, `Plugins off` the
+    /// turn-on dialog.
+    fn exe_selector(&mut self, ui: &mut Ui) {
+        if self.exe.as_os_str().is_empty() {
+            let text = RichText::new(format!("{}  Choose your game", icon::FOLDER)).color(theme::ACCENT);
+            let button = egui::Button::new(text).fill(theme::SURFACE).corner_radius(CornerRadius::same(8));
+            if ui.add(button).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Pick the game's .exe file").clicked() {
+                self.actions.push(Action::PickExe);
+            }
+            return;
+        }
+        let name = folder_name(&self.exe);
+        let text = RichText::new(format!("{}  {name}  —  {}", icon::FOLDER, folder_name(&self.client))).color(theme::SOFT);
+        let button = egui::Button::new(text).fill(theme::SURFACE).corner_radius(CornerRadius::same(8));
+        if ui.add(button).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{}\nClick to choose another game", self.exe.display())).clicked() {
+            self.actions.push(Action::PickExe);
+        }
+
+        let locked = self.running();
+        let mut action = |ui: &mut Ui, text: String, color: Color32, hint: String, op: Op| {
+            let response = ui.add_enabled(!locked, theme::chip_button(&text, color));
+            if response.on_hover_text(hint).on_disabled_hover_text("Close the game first").clicked() {
+                self.actions.push(Action::AskSetup(op));
+            }
+        };
+        match &self.exe_info.kind {
+            Some(ExeKind::PluginBuild) => match &self.exe_info.update {
+                Some(_) => action(ui, format!("{}  Update available", icon::ARROW_CIRCLE_UP), theme::AMBER, "Newer plugins are ready: click to update".to_owned(), Op::Update),
+                None => {
+                    theme::chip(ui, &format!("{}  Plugins on", icon::CHECK_CIRCLE), theme::GREEN).on_hover_text(format!("{name} loads plugins"));
+                }
+            },
+            Some(ExeKind::NoLoader) => action(ui, format!("{}  Plugins off", icon::WARNING), theme::AMBER, "Click to turn on plugins for this game".to_owned(), Op::Setup),
+            Some(ExeKind::NotAnExe(why)) => {
+                theme::chip(ui, &format!("{}  Not a game", icon::WARNING), theme::RED).on_hover_text(why.clone());
+            }
+            None => {}
+        }
+    }
+
+    /// Starts the chosen exe: the one filled accent button. Shows "Running" instead while that exe (not another one of
+    /// the folder) runs.
+    fn run_button(&mut self, ui: &mut Ui) {
+        if let Some(process) = self.game.launched.first() {
+            let button = egui::Button::new(RichText::new(format!("{}  Running", icon::PLAY)).color(theme::GREEN)).fill(theme::SURFACE).corner_radius(CornerRadius::same(8));
+            ui.add_enabled(false, button).on_disabled_hover_text(format!("{} is running (pid {})", process.name(), process.pid));
+            return;
+        }
+        let missing = if self.exe.as_os_str().is_empty() {
+            Some("Choose the game executable first".to_owned())
+        } else if !self.exe.is_file() {
+            Some(format!("{} does not exist", self.exe.display()))
+        } else if self.no_loader() {
+            Some(format!("{} is the original game: turn on plugins first", folder_name(&self.exe)))
+        } else {
+            None
+        };
+        // The accent marks the one thing to do next; while Run can't run, that's elsewhere (e.g. Set up plugins).
+        let button = if missing.is_none() { theme::primary(format!("{}  Run", icon::PLAY)) } else { theme::secondary(format!("{}  Run", icon::PLAY)) };
+        let response = ui.add_enabled(missing.is_none(), button);
+        match missing {
+            Some(reason) => {
+                response.on_disabled_hover_text(reason);
+            }
+            None => {
+                if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Start {}", self.exe.display())).clicked() {
+                    self.actions.push(Action::Run);
+                }
+            }
+        }
+    }
+
+    /// The gear menu: a standard menu, one line and one click per item. Safe items first, the destructive one (go back
+    /// to the original game) last and in red; the paths each item acts on are in its tooltip.
     fn settings_menu(&mut self, ui: &mut Ui) {
         let gear = RichText::new(icon::GEAR_SIX).size(16.0).color(theme::MUTED);
+        let can_go_back = matches!(self.exe_info.kind, Some(ExeKind::PluginBuild)) && self.exe_info.backup.is_some();
+        let running = self.running();
+        let several_exes = exe_count(&self.client) > 1;
+        let mut picked = None;
+        let mut reload = false;
+        let mut go_back = false;
         ui.menu_button(gear, |ui| {
-            ui.set_min_width(320.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let mut folder = |ui: &mut Ui, title: &str, path: &Path, action: Action| {
-                ui.label(RichText::new(title).font(FontId::new(12.5, theme::semibold())).color(theme::MUTED));
-                ui.horizontal(|ui| {
-                    let shown = if path.as_os_str().is_empty() { "Not set".to_owned() } else { path.display().to_string() };
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::quiet_button(ui, "Change", theme::ACCENT, theme::ACCENT).clicked() {
-                            self.actions.push(action);
-                            ui.close();
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(shown).color(theme::SOFT)).truncate());
-                        });
-                    });
-                });
+            ui.set_width(250.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let item = |ui: &mut Ui, glyph: &str, text: &str, color: Color32, enabled: bool| {
+                let button = egui::Button::new(RichText::new(format!("{glyph}   {text}")).size(13.5).color(color))
+                    .frame_when_inactive(false)
+                    .min_size(Vec2::new(ui.available_width(), 30.0));
+                ui.add_enabled(enabled, button).on_hover_cursor(CursorIcon::PointingHand)
             };
-            folder(ui, "Game folder", &self.client, Action::PickClient);
-            ui.add_space(6.0);
-            folder(ui, "Build output", &self.build, Action::PickBuild);
-            ui.add_space(6.0);
+            let shown = |path: &Path| if path.as_os_str().is_empty() { "Not chosen".to_owned() } else { path.display().to_string() };
+
+            let mut game_hint = format!("Now: {}", shown(&self.exe));
+            if several_exes {
+                game_hint.push_str("\nPlugins apply to every game program in this folder.");
+            }
+            if item(ui, icon::GAME_CONTROLLER, "Choose game…", theme::SOFT, true).on_hover_text(game_hint).clicked() {
+                picked = Some(Action::PickExe);
+            }
+            if item(ui, icon::FOLDER_OPEN, "Choose plugin files folder…", theme::SOFT, true).on_hover_text(format!("Now: {}", shown(&self.build))).clicked() {
+                picked = Some(Action::PickBuild);
+            }
+            ui.add_space(3.0);
             ui.separator();
-            if theme::quiet_button(ui, &format!("{}  Reload from disk", icon::ARROWS_CLOCKWISE), theme::SOFT, theme::TEXT).clicked() {
-                self.actions.push(Action::Reload);
+            ui.add_space(3.0);
+            if item(ui, icon::ARROWS_CLOCKWISE, "Reload from disk", theme::SOFT, true).on_hover_text("Read the plugin files and the game folder again").clicked() {
+                reload = true;
+            }
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
+            if item(ui, icon::EXPORT, "Export settings…", theme::SOFT, true)
+                .on_hover_text("Save which plugins are on and your changed settings to a file, to back them up or share them")
+                .clicked()
+            {
+                picked = Some(Action::ExportSettings);
+            }
+            let response = item(ui, icon::DOWNLOAD_SIMPLE, "Import settings…", theme::SOFT, !running);
+            if response
+                .on_hover_text("Apply a settings file: its plugins turn on or off and its settings change; everything else stays as it is")
+                .on_disabled_hover_text("Close the game first")
+                .clicked()
+            {
+                picked = Some(Action::AskImport);
+            }
+            if can_go_back {
+                ui.add_space(3.0);
+                ui.separator();
+                ui.add_space(3.0);
+                let response = item(ui, icon::ARROW_COUNTER_CLOCKWISE, "Go back to the original game…", theme::RED, !running);
+                if response.on_hover_text("Play without plugins; you can turn them back on later").on_disabled_hover_text("Close the game first").clicked() {
+                    go_back = true;
+                }
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("RO Plugins {}", env!("CARGO_PKG_VERSION"))).size(11.0).color(theme::FAINT));
+            });
+            ui.add_space(2.0);
+            if picked.is_some() || reload || go_back {
                 ui.close();
             }
-            ui.label(RichText::new(format!("ro-plugins {}", env!("CARGO_PKG_VERSION"))).size(11.5).color(theme::FAINT));
         })
         .response
         .on_hover_text("Settings");
+        if let Some(action) = picked {
+            self.actions.push(action);
+        }
+        if reload {
+            self.actions.push(Action::Reload);
+        }
+        if go_back {
+            self.actions.push(Action::AskSetup(Op::Restore));
+        }
     }
 
     // ---- left: plugin list ----------------------------------------------------------------------------------
@@ -491,44 +1077,90 @@ impl App {
             .id(search_id())
             .hint_text(RichText::new(format!("{}  Search", icon::MAGNIFYING_GLASS)).color(theme::FAINT))
             .margin(Margin::symmetric(10, 8))
-            .desired_width(f32::INFINITY);
+            .desired_width(ui.available_width());
         ui.add(search);
         if std::mem::take(&mut self.focus_search) {
             ui.memory_mut(|memory| memory.request_focus(search_id()));
         }
+        ui.add_space(6.0);
+        // One segmented control for the three views: labelled, with counts, one active at a time. The accent pill
+        // slides to the chosen segment and the labels fade between muted and white as it passes.
+        let total = snapshot.found.len();
+        let on = snapshot.found.keys().filter(|name| !snapshot.is_off(name)).count();
+        let recommended = snapshot.found.keys().filter(|name| snapshot.is_recommended(name)).count();
+        let segments = [
+            (Show::All, format!("{}  {total}", icon::SQUARES_FOUR), "All plugins"),
+            (Show::On, format!("{}  {on}", icon::TOGGLE_RIGHT), "Plugins turned on"),
+            (Show::Recommended, format!("{}  {recommended}", icon::STAR), "Recommended plugins: what a server client needs to start and connect"),
+        ];
+        let (track, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
+        let width = track.width() / segments.len() as f32;
+        let chosen = segments.iter().position(|(show, _, _)| *show == self.show).unwrap_or(0) as f32;
+        let at = ui.ctx().animate_value_with_time(ui.id().with("show-pill"), chosen, 0.09);
+        let painter = ui.painter_at(track);
+        painter.rect_filled(track, CornerRadius::same(8), theme::FIELD);
+        let pill = Rect::from_min_size(egui::pos2(track.left() + at * width, track.top()), Vec2::new(width, track.height()));
+        painter.rect_filled(pill, CornerRadius::same(8), theme::ACCENT_FILL);
+        for (index, (show, label, hint)) in segments.into_iter().enumerate() {
+            let rect = Rect::from_min_size(egui::pos2(track.left() + index as f32 * width, track.top()), Vec2::new(width, track.height()));
+            let response = ui.interact(rect, ui.id().with(("show", index)), Sense::click());
+            let under = (1.0 - (at - index as f32).abs()).clamp(0.0, 1.0);
+            let hover = if response.hovered() && self.show != show { 0.25 } else { 0.0 };
+            let ink = theme::lerp_color(theme::lerp_color(theme::MUTED, theme::TEXT, hover), Color32::WHITE, under);
+            painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), ink);
+            if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                self.show = show;
+            }
+        }
         ui.add_space(8.0);
 
-        let running = !self.game.running.is_empty();
-        let needle = self.search.trim().to_lowercase();
-        let shown = |name: &&String| needle.is_empty() || name.to_lowercase().contains(&needle);
-        let (attention, rest): (Vec<&String>, Vec<&String>) =
-            snapshot.names.iter().filter(shown).partition(|name| snapshot.health[*name].needs_attention());
+        let running = self.locked();
+        let listing = self.visible();
+        let searching = !self.search.trim().is_empty();
+        let mut fold = None;
+        let now = Instant::now();
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            let grouped = !attention.is_empty();
-            for (title, names) in [("Needs attention", &attention), ("Everything else", &rest)] {
-                if names.is_empty() {
-                    continue;
-                }
-                if grouped {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(title).size(11.5).color(theme::FAINT));
-                    });
-                    ui.add_space(2.0);
-                }
+            let mut rows = |ui: &mut Ui, names: &[String]| {
                 for name in names {
-                    let selected = matches!(self.page, Page::Plugins) && self.selected.as_ref() == Some(*name);
-                    if let Some(action) = plugin_row(ui, snapshot, name, selected, running) {
+                    let selected = matches!(self.page, Page::Plugins) && self.selected.as_ref() == Some(name);
+                    let feedback = self.feedback.get(&(name.clone(), None)).filter(|f| f.error.is_none()).map(|f| saved_alpha(f.at, now));
+                    if let Some(action) = plugin_row(ui, snapshot, name, &listing.hits[name], selected, running, feedback.unwrap_or(0.0)) {
                         self.actions.push(action);
                     }
                 }
+            };
+            if !listing.attention.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Needs attention").size(11.5).color(theme::FAINT));
+                });
+                ui.add_space(2.0);
+                rows(ui, &listing.attention);
             }
-            if attention.is_empty() && rest.is_empty() {
+            for group in &listing.groups {
+                let open = searching || self.expanded.contains(group.title());
+                let on = group.names.iter().filter(|name| snapshot.found.contains_key(*name) && !snapshot.is_off(name)).count();
+                ui.add_space(6.0);
+                if category_header(ui, group.title(), on, group.names.len(), open, !searching) {
+                    fold = Some(group.title().to_owned());
+                }
+                if open {
+                    rows(ui, &group.names);
+                }
+            }
+            if listing.is_empty() {
                 ui.add_space(28.0);
                 ui.vertical_centered(|ui| {
-                    let text = if snapshot.names.is_empty() { "No plugins yet" } else { "No plugin matches" };
+                    let text = match (snapshot.names.is_empty(), self.show, searching) {
+                        (true, _, _) => "No plugins yet",
+                        (false, Show::On, true) => "No enabled plugin matches",
+                        (false, Show::On, false) => "No plugin is turned on",
+                        (false, Show::Recommended, true) => "No recommended plugin matches",
+                        (false, Show::Recommended, false) => "No recommended plugin is installed",
+                        (false, Show::All, _) => "No plugin matches",
+                    };
                     ui.label(RichText::new(text).color(theme::MUTED));
                 });
             }
@@ -538,13 +1170,20 @@ impl App {
                 notice(ui, icon::WARNING, theme::AMBER, &problem);
             }
         });
+        if let Some(title) = fold {
+            if !self.expanded.remove(&title) {
+                self.expanded.insert(title);
+            }
+        }
     }
 
     // ---- right: the selected plugin ---------------------------------------------------------------------------
 
     fn details(&mut self, ui: &mut Ui) {
         let Some(snapshot) = &self.snapshot else { return };
-        let running = !self.game.running.is_empty();
+        let running = self.locked();
+        // Why editing is locked, said as it is: a closed game with no plugin loader is not "running".
+        let lock_reason = if self.running() { "Locked while the game is running." } else { "Turn on plugins for this game to change this." };
         let Some(name) = self.selected.clone().filter(|name| snapshot.health.contains_key(name)) else {
             let can_install = self.build_listing.as_ref().is_some_and(|listing| !listing.plugins.is_empty());
             if snapshot.names.is_empty() {
@@ -557,7 +1196,7 @@ impl App {
                     });
                 }
             } else {
-                empty_state(ui, icon::PUZZLE_PIECE, "Select a plugin", "Pick one from the list to see what it needs and whether it is running.");
+                self.overview(ui);
             }
             return;
         };
@@ -569,19 +1208,33 @@ impl App {
             ui.label(RichText::new(&name).font(FontId::new(22.0, theme::semibold())).color(theme::TEXT));
             if let Some(manifest) = manifest {
                 ui.label(RichText::new(manifest.version.to_string()).size(14.0).color(theme::MUTED));
+                ui.label(RichText::new(&manifest.category).size(14.0).color(theme::FAINT));
+            }
+            if snapshot.is_recommended(&name) {
+                theme::chip(ui, &format!("{}  Recommended", icon::STAR), theme::ACCENT).on_hover_text(RECOMMENDED_HINT);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if manifest.is_some() {
-                    if running {
-                        theme::quiet_button(ui, "Uninstall", theme::FAINT, theme::FAINT).on_hover_text("Close the game to uninstall plugins");
-                    } else if theme::quiet_button(ui, "Uninstall", theme::MUTED, theme::RED).clicked() {
-                        self.actions.push(Action::AskUninstall(name.clone()));
+                // Rare actions out of the way: Open folder and the destructive Uninstall behind ⋯.
+                let dots = egui::Button::new(RichText::new(icon::DOTS_THREE).size(18.0).color(theme::MUTED)).frame_when_inactive(false).corner_radius(CornerRadius::same(8));
+                let (response, _) = egui::containers::menu::MenuButton::from_button(dots).ui(ui, |ui| {
+                    ui.set_min_width(200.0);
+                    let item = |ui: &mut Ui, text: RichText, enabled: bool| {
+                        ui.add_enabled(enabled, egui::Button::new(text).frame_when_inactive(false).min_size(Vec2::new(ui.available_width(), 28.0)))
+                    };
+                    if item(ui, RichText::new(format!("{}  Open folder", icon::FOLDER_OPEN)), true).clicked() {
+                        self.actions.push(Action::OpenFolder(snapshot.client.plugins.clone()));
+                        ui.close();
                     }
-                }
-                if theme::quiet_button(ui, "Open folder", theme::MUTED, theme::TEXT).clicked() {
-                    self.actions.push(Action::OpenFolder(snapshot.client.plugins.clone()));
-                }
+                    if manifest.is_some() {
+                        ui.separator();
+                        let response = item(ui, RichText::new(format!("{}  Uninstall…", icon::TRASH)).color(theme::RED), !running);
+                        if response.on_disabled_hover_text("Close the game to uninstall plugins").clicked() {
+                            self.actions.push(Action::AskUninstall(name.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+                response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("More");
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -593,7 +1246,7 @@ impl App {
                 ui.label(RichText::new(detail).color(theme::MUTED));
             }
         });
-        if let Some(text) = self.descriptions.get(&name).map(|json| json.description.as_str()).filter(|text| !text.is_empty()) {
+        if let Some(text) = manifest.map(|m| m.description.as_str()).filter(|text| !text.is_empty()) {
             ui.add_space(6.0);
             ui.label(RichText::new(text).size(14.0).color(theme::SOFT));
         }
@@ -607,7 +1260,7 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(RichText::new("Enabled").color(theme::TEXT));
                         let hint = if running {
-                            "Locked while the game is running."
+                            lock_reason
                         } else if !on {
                             "Stays installed, but the game skips it."
                         } else if health.needs_attention() {
@@ -622,8 +1275,75 @@ impl App {
                         if theme::toggle(ui, rect, ui.id().with("enabled"), &mut on, !running).changed() {
                             self.actions.push(Action::SetOff(name.clone(), !on));
                         }
+                        save_feedback(ui, self.feedback.get(&(name.clone(), None)));
                     });
                 });
+            });
+        }
+
+        if let Some(manifest) = manifest.filter(|m| !m.settings.is_empty()) {
+            ui.add_space(22.0);
+            theme::section(ui, "Settings");
+            let note = if running {
+                format!("{}  {lock_reason}", icon::LOCK_SIMPLE)
+            } else {
+                "Saved automatically; changes apply the next time the game starts.".to_owned()
+            };
+            // The settings that apply, in display order: a setting with `when` hides unless its controlling setting
+            // (its draft while being edited, else its saved value) holds one of the listed values.
+            let value_of = |key: &str| {
+                let setting = manifest.settings.iter().find(|setting| setting.key == key)?;
+                Some(self.drafts.get(&(name.clone(), setting.key.clone())).unwrap_or_else(|| setting.current()))
+            };
+            let shown: Vec<&Setting> = display_order(&manifest.settings).into_iter().filter(|setting| setting.is_shown(value_of)).collect();
+            // One "Reset all" for the whole section, beside the note just above the card; disabled when every shown
+            // setting is at its default (a hidden one is ignored by its plugin), but it resets hidden ones too.
+            let changed = shown.iter().any(|setting| setting.is_changed());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(note).size(12.5).color(if running { theme::AMBER } else { theme::MUTED }));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!running && changed, |ui| {
+                        let response = theme::quiet_button(ui, "Reset all", if changed { theme::MUTED } else { theme::FAINT }, theme::ACCENT);
+                        let response = if changed { response.on_hover_text("Every setting back to its default") } else { response.on_disabled_hover_text("Every setting is at its default") };
+                        if response.clicked() {
+                            for setting in manifest.settings.iter().filter(|s| s.is_set()) {
+                                self.drafts.remove(&(name.clone(), setting.key.clone()));
+                                self.actions.push(Action::SetValue(name.clone(), setting.key.clone(), None));
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+            card(ui, |ui| {
+                for (index, setting) in shown.into_iter().enumerate() {
+                    if index > 0 {
+                        divider(ui);
+                    }
+                    let id = (name.clone(), setting.key.clone());
+                    let mut value = self.drafts.get(&id).cloned().unwrap_or_else(|| setting.current().clone());
+                    let feedback = self.feedback.get(&(name.clone(), Some(setting.key.clone())));
+                    let edit = setting_field(ui, setting, &mut value, !running, feedback);
+                    match edit {
+                        Edit::None => {}
+                        Edit::Draft => {
+                            self.drafts.insert(id, value);
+                        }
+                        // Leaving a field unchanged writes nothing (no `value = <default>` appears).
+                        Edit::Commit => {
+                            self.drafts.remove(&id);
+                            if value == *setting.current() {
+                                continue;
+                            }
+                            self.actions.push(Action::SetValue(name.clone(), setting.key.clone(), Some(value)));
+                        }
+                        Edit::Reset => {
+                            self.drafts.remove(&id);
+                            self.actions.push(Action::SetValue(name.clone(), setting.key.clone(), None));
+                        }
+                        Edit::Pick(element) => self.actions.push(Action::PickPath(name.clone(), setting.key.clone(), element)),
+                    }
+                }
             });
         }
 
@@ -731,20 +1451,37 @@ impl App {
         });
     }
 
+    /// What the right side shows with no plugin selected: how many plugins are on, and where to go next, centred in
+    /// the visible area.
+    fn overview(&mut self, ui: &mut Ui) {
+        let Some(snapshot) = &self.snapshot else { return };
+        let total = snapshot.found.len();
+        let on = snapshot.found.keys().filter(|name| !snapshot.is_off(name)).count();
+        let block = 100.0;
+        let visible = ui.clip_rect().bottom() - ui.cursor().top();
+        ui.add_space(((visible - block) / 2.0).max(32.0));
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(icon::PUZZLE_PIECE).size(40.0).color(theme::ACCENT));
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("{on} of {total} plugins on")).font(FontId::new(20.0, theme::semibold())).color(theme::TEXT));
+            ui.label(RichText::new(format!("{}  Pick a plugin on the left to see and change it.", icon::ARROW_LEFT)).color(theme::MUTED));
+        });
+    }
+
     // ---- install ----------------------------------------------------------------------------------------------
 
     fn install_page(&mut self, ui: &mut Ui) {
+        let running = self.locked();
         let Page::Install(form) = &mut self.page else { return };
         let Some(snapshot) = &self.snapshot else { return };
-        let running = !self.game.running.is_empty();
         ui.label(RichText::new("Install plugins").font(FontId::new(22.0, theme::semibold())).color(theme::TEXT));
         ui.label(RichText::new("Copies built plugins into this game folder. Installed plugins are updated in place.").color(theme::MUTED));
         ui.add_space(18.0);
 
         let Some(listing) = self.build_listing.as_ref().filter(|listing| !listing.plugins.is_empty()) else {
-            empty_state(ui, icon::PACKAGE, "Nothing built yet", "Build the plugins first, or point to another build output.");
+            empty_state(ui, icon::PACKAGE, "No plugins to install", "The folder with new plugins wasn't found. Point to it to continue.");
             ui.vertical_centered(|ui| {
-                if ui.add(theme::primary("Choose build output")).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                if ui.add(theme::primary("Choose plugin folder")).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.actions.push(Action::PickBuild);
                 }
             });
@@ -842,6 +1579,253 @@ impl App {
         });
     }
 
+    // ---- exe: setup, update, restore -----------------------------------------------------------------------------
+
+    /// Runs setup, update or restore on a worker thread (elevated only when the client folder needs it); the window
+    /// shows a progress modal and reports in a toast.
+    fn run_setup(&mut self, op: Op) {
+        if self.running() {
+            return self.notify(Tone::Bad, "Close the game first: plugins can't change while it runs.", None);
+        }
+        let request = elevate::Request { op, exe: self.exe.clone(), build: Some(self.build.clone()) };
+        let title = match op {
+            Op::Setup => "Turning on plugins…",
+            Op::Update => "Updating plugins…",
+            Op::Restore => "Going back to the original game…",
+        };
+        self.start_job(title.to_owned(), JobKind::Setup(op), move || {
+            let reply = elevate::perform(&request, elevate::elevated);
+            match reply.error {
+                None => Ok(()),
+                Some(_) if reply.code == EXIT_RUNNING => Err("Close the game first: plugins can't change while it runs.".to_owned()),
+                Some(error) => Err(sentence(&error)),
+            }
+        });
+    }
+
+    /// Above the content: the no-loader banner (the exe needs setup before anything works), then the failure banner.
+    fn banners(&mut self, ui: &mut Ui) {
+        let name = folder_name(&self.exe);
+        if let Some(ExeKind::NoLoader) = &self.exe_info.kind {
+            egui::Frame::new().fill(theme::AMBER.gamma_multiply(0.09)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Text, then its actions on their own row under it, primary first: they follow the reading order,
+                // sit right by the sentence they answer, and can never overlap the text however long the exe name.
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(icon::WARNING).size(18.0).color(theme::AMBER));
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new("Plugins are off for this game").font(FontId::new(14.0, theme::semibold())).color(theme::TEXT)).wrap());
+                        ui.add(egui::Label::new(RichText::new(format!("{name} is the original game. Turn on plugins to use them; you can go back anytime.")).size(12.5).color(theme::SOFT)).wrap());
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let setup = ui.add_enabled(!self.running(), theme::primary(format!("{}  Turn on plugins", icon::PUZZLE_PIECE))).on_hover_cursor(CursorIcon::PointingHand);
+                            if setup.on_disabled_hover_text("Close the game first").clicked() {
+                                self.actions.push(Action::AskSetup(Op::Setup));
+                            }
+                            if ui.add(theme::secondary(format!("{}  Choose another game", icon::FOLDER_OPEN))).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                self.actions.push(Action::PickExe);
+                            }
+                        });
+                    });
+                });
+            });
+            ui.add_space(18.0);
+        }
+        self.failure_banner(ui);
+    }
+
+    /// `1 plugin failed: InputLimits — built for a different Ragexe.exe`, with Update when rebuilt plugins fix it,
+    /// else Show. Dismissed for the session until the failures change.
+    fn failure_banner(&mut self, ui: &mut Ui) {
+        let Some(snapshot) = &self.snapshot else { return };
+        let failures = snapshot.failures();
+        if failures.is_empty() || self.dismissed.as_ref() == Some(&failures) {
+            return;
+        }
+        let why = |failure: &Failure| if failure.other_exe { "made for another version of the game".to_owned() } else { failure.reason.clone() };
+        let title = match failures.as_slice() {
+            [one] => format!("1 plugin failed: {} — {}", one.name, why(one)),
+            many => format!("{} failed: {}", plugins(many.len()), many.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")),
+        };
+        let update = failures.iter().any(|f| f.other_exe) && self.exe_info.update.is_some();
+        let mut dismiss = false;
+        egui::Frame::new().fill(theme::RED.gamma_multiply(0.09)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::WARNING_OCTAGON).size(18.0).color(theme::RED));
+                let detail = failures.iter().map(|f| format!("{} — {}", f.name, why(f))).collect::<Vec<_>>().join("\n");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::quiet_button(ui, icon::X, theme::MUTED, theme::TEXT).on_hover_text("Dismiss for this session").clicked() {
+                        dismiss = true;
+                    }
+                    if update {
+                        let enabled = !self.running();
+                        if ui.add_enabled(enabled, theme::secondary("Update")).on_hover_text("Get the plugins made for this game").clicked() {
+                            self.actions.push(Action::AskSetup(Op::Update));
+                        }
+                    } else if theme::quiet_button(ui, "Show", theme::ACCENT, theme::ACCENT).clicked() {
+                        self.actions.push(Action::Select(failures[0].name.clone()));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&title).color(theme::TEXT)).truncate()).on_hover_text(detail);
+                    });
+                });
+            });
+        });
+        ui.add_space(14.0);
+        if dismiss {
+            self.dismissed = Some(failures);
+        }
+    }
+
+    /// Setup, update or restore, said for someone who knows nothing of loaders or builds: a before → after picture,
+    /// three short points (what changes, what's kept, how to undo), and the technical details folded away.
+    fn setup_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &self.setup else { return };
+        let op = dialog.op;
+        let name = folder_name(&self.exe);
+        let backup = folder_name(&exe_setup::backup_of(&self.exe));
+        let set = PluginSet::find(&self.build);
+        let mut close = false;
+        let mut confirm = false;
+        let mut pick = false;
+        let frame = egui::Frame::new()
+            .fill(theme::SURFACE)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(24))
+            .shadow(Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(160) });
+        let modal = egui::Modal::new(Id::new("setup")).frame(frame).show(ctx, |ui| {
+            ui.set_width(440.0);
+            let title = match op {
+                Op::Setup => "Turn on plugins for this game?",
+                Op::Update => "Update to the latest plugins?",
+                Op::Restore => "Go back to the original game?",
+            };
+            ui.label(RichText::new(title).font(FontId::new(17.0, theme::semibold())).color(theme::TEXT));
+            ui.add_space(14.0);
+
+            // One simple, symmetric picture of what the game becomes, worded the way a player thinks of it (the game,
+            // not its files); file names live under Details. Update changes nothing visible, so it has no picture.
+            let original = (icon::GAME_CONTROLLER, "Original game", theme::MUTED);
+            let modded = (icon::PUZZLE_PIECE, "Game with plugins", theme::ACCENT);
+            match op {
+                Op::Setup => before_after(ui, original, modded),
+                Op::Restore => before_after(ui, modded, original),
+                Op::Update => {}
+            }
+            if op != Op::Update {
+                ui.add_space(16.0);
+            }
+
+            // Only what the picture can't show, one short line each, plain text: no per-line icons to parse.
+            let points: &[&str] = match op {
+                Op::Setup => &["You can go back to the original game anytime.", "Your plugin choices and settings are kept."],
+                Op::Update => &["The game and its plugins get the newest version.", "Your plugin choices and settings are kept."],
+                Op::Restore => &["Nothing is deleted: you can turn plugins back on later."],
+            };
+            for point in points {
+                ui.add(egui::Label::new(RichText::new(*point).size(13.5).color(theme::SOFT)).wrap());
+            }
+
+            // The source folder only needs attention when it's wrong; otherwise it waits under Details.
+            if op != Op::Restore {
+                if set.is_err() {
+                    ui.add_space(6.0);
+                    let (headline, hint) = missing_build(&self.build);
+                    notice(ui, icon::WARNING, theme::RED, &format!("{headline}\n{hint}"));
+                    ui.add_space(4.0);
+                    if ui.add(theme::secondary(format!("{}  Choose the plugin files folder", icon::FOLDER_OPEN))).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        pick = true;
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            let details_open = op != Op::Restore && set.is_err();
+            egui::CollapsingHeader::new(RichText::new("Details").size(12.5).color(theme::MUTED)).id_salt("setup-details").default_open(details_open).show(ui, |ui| {
+                let steps: Vec<String> = match op {
+                    Op::Setup => vec![
+                        format!("{name} is renamed to {backup}."),
+                        format!("The plugin build is copied in as {name}."),
+                        "RoPluginHost.dll and every built plugin are installed; new plugins start off except ClientInfo, GrfsEmbedded, ReadDataFolderFirst, ServiceFixes and SystemTweaks, which get their recommended settings.".to_owned(),
+                    ],
+                    Op::Update => vec![format!("{name}, RoPluginHost.dll and every plugin are replaced from the build output; new plugins start off.")],
+                    Op::Restore => vec![format!("{backup} becomes {name} again; the files in plugins\\ stay.")],
+                };
+                for step in steps {
+                    ui.add(egui::Label::new(RichText::new(format!("•  {step}")).size(12.5).color(theme::MUTED)).wrap());
+                }
+                if op == Op::Update {
+                    let changes: Vec<(String, String, Color32)> = self
+                        .build_listing
+                        .iter()
+                        .flat_map(|listing| &listing.plugins)
+                        .filter_map(|plugin| {
+                            let new = plugin.manifest.version.to_string();
+                            match plugin.change() {
+                                Change::Same => None,
+                                Change::New => Some((plugin.manifest.name.clone(), format!("new  {new}"), theme::GREEN)),
+                                Change::Upgrade => Some((plugin.manifest.name.clone(), format!("{} → {new}", plugin.installed.as_ref()?), theme::ACCENT)),
+                                Change::Downgrade => Some((plugin.manifest.name.clone(), format!("{} → {new}", plugin.installed.as_ref()?), theme::AMBER)),
+                            }
+                        })
+                        .collect();
+                    ui.add_space(6.0);
+                    let heading = if changes.is_empty() { "Every plugin is already at this version.".to_owned() } else { format!("{} changed:", plugins(changes.len())) };
+                    ui.label(RichText::new(heading).size(12.5).color(theme::SOFT));
+                    ScrollArea::vertical().id_salt("update-changes").max_height(180.0).show(ui, |ui| {
+                        egui::Grid::new("update-changes-grid").num_columns(2).spacing([24.0, 3.0]).show(ui, |ui| {
+                            for (name, change, color) in &changes {
+                                ui.label(RichText::new(name).size(12.5).color(theme::TEXT));
+                                ui.label(RichText::new(change).size(12.5).color(*color));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+                if op != Op::Restore {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("From").size(12.5).color(theme::MUTED));
+                        let shown = if self.build.as_os_str().is_empty() { "Not set".to_owned() } else { self.build.display().to_string() };
+                        ui.add(egui::Label::new(RichText::new(shown).size(12.5).color(theme::SOFT)).truncate());
+                        if theme::quiet_button(ui, "Change", theme::ACCENT, theme::ACCENT).clicked() {
+                            pick = true;
+                        }
+                    });
+                }
+            });
+            if self.needs_elevation {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("{}  This folder needs administrator rights: Windows will ask.", icon::SHIELD_CHECK)).size(12.5).color(theme::AMBER));
+            }
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = match op {
+                    Op::Setup => "Turn on plugins",
+                    Op::Update => "Update",
+                    Op::Restore => "Go back",
+                };
+                let ready = op == Op::Restore || set.is_ok();
+                if ui.add_enabled(ready, theme::primary(label)).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    confirm = true;
+                }
+                if theme::quiet_button(ui, "Cancel", theme::MUTED, theme::TEXT).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if pick {
+            self.actions.push(Action::PickBuild);
+        }
+        if confirm {
+            self.actions.push(Action::RunSetup(op));
+        }
+        if confirm || close || modal.should_close() {
+            self.setup = None;
+        }
+    }
+
     fn uninstall_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &self.uninstall else { return };
         let mut close = false;
@@ -855,7 +1839,7 @@ impl App {
             ui.set_width(400.0);
             ui.label(RichText::new(format!("Uninstall {}?", dialog.name)).font(FontId::new(17.0, theme::semibold())).color(theme::TEXT));
             ui.add_space(2.0);
-            ui.label(RichText::new("Its files are removed from this game folder. You can install it again from the build output.").color(theme::MUTED));
+            ui.label(RichText::new("Its files are removed from this game folder. You can install it again later.").color(theme::MUTED));
             if !dialog.dependents.is_empty() {
                 ui.add_space(10.0);
                 ui.label(RichText::new("These plugins need it and are uninstalled too:").color(theme::SOFT));
@@ -879,6 +1863,107 @@ impl App {
         }
         if confirm || close || modal.should_close() {
             self.uninstall = None;
+        }
+    }
+
+    fn export_settings(&mut self) {
+        let Some(snapshot) = &self.snapshot else { return };
+        let client = snapshot.client.clone();
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("Export settings")
+            .add_filter("RO Plugins settings", &["toml"])
+            .set_file_name("ro-plugins-settings.toml")
+            .save_file()
+        else {
+            return;
+        };
+        match profile::export_to(&client, &file) {
+            Ok(()) => self.notify(Tone::Good, format!("Settings saved to {}", file.display()), None),
+            Err(error) => self.notify(Tone::Bad, refusal(&error), None),
+        }
+    }
+
+    fn ask_import(&mut self) {
+        let Some(snapshot) = &self.snapshot else { return };
+        let client = snapshot.client.clone();
+        let Some(file) = rfd::FileDialog::new().set_title("Import settings").add_filter("RO Plugins settings", &["toml"]).pick_file() else {
+            return;
+        };
+        match profile::plan_import_from(&client, &file) {
+            Ok(plan) => self.import = Some(ImportDialog { file, plan }),
+            Err(error) => self.notify(Tone::Bad, refusal(&error), None),
+        }
+    }
+
+    fn import_settings(&mut self) {
+        let Some(dialog) = self.import.take() else { return };
+        let plan = dialog.plan;
+        let count = plan.turn_on.len() + plan.turn_off.len() + plan.changes.len();
+        match self.run_op(|client, processes, out| profile::apply_import(client, &plan, processes, out)) {
+            Ok(()) => self.notify(Tone::Good, format!("Imported: {count} change{}", if count == 1 { "" } else { "s" }), None),
+            Err(error) => self.notify(Tone::Bad, error, None),
+        }
+    }
+
+    /// What an import changes, before it is applied.
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &self.import else { return };
+        let plan = &dialog.plan;
+        let mut close = false;
+        let mut confirm = false;
+        let frame = egui::Frame::new()
+            .fill(theme::SURFACE)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(24))
+            .shadow(Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(160) });
+        let modal = egui::Modal::new(Id::new("import")).frame(frame).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new("Import settings?").font(FontId::new(17.0, theme::semibold())).color(theme::TEXT));
+            ui.add_space(2.0);
+            let file = dialog.file.file_name().map_or_else(|| dialog.file.display().to_string(), |name| name.to_string_lossy().into_owned());
+            ui.label(RichText::new(format!("From {file}. Plugins and settings it doesn't mention stay as they are.")).color(theme::MUTED));
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                let line = |ui: &mut Ui, text: String, color: Color32| {
+                    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                };
+                if plan.is_empty() {
+                    line(ui, "Nothing to change: this game already has these settings.".to_owned(), theme::SOFT);
+                }
+                for name in &plan.turn_on {
+                    line(ui, format!("•  Turn on {name}"), theme::TEXT);
+                }
+                for name in &plan.turn_off {
+                    line(ui, format!("•  Turn off {name}"), theme::TEXT);
+                }
+                for change in &plan.changes {
+                    line(ui, format!("•  {} › {}: {} → {}", change.plugin, change.label, change.from, change.to), theme::TEXT);
+                    if change.missing_path {
+                        line(ui, "    This file or folder doesn't exist on this PC.".to_owned(), theme::AMBER);
+                    }
+                }
+                if !plan.skipped.is_empty() {
+                    ui.add_space(8.0);
+                    line(ui, "Left out:".to_owned(), theme::SOFT);
+                    for skipped in &plan.skipped {
+                        line(ui, format!("•  {skipped}"), theme::MUTED);
+                    }
+                }
+            });
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !plan.is_empty() && ui.add(theme::primary("Import")).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    confirm = true;
+                }
+                if theme::quiet_button(ui, if plan.is_empty() { "Close" } else { "Cancel" }, theme::MUTED, theme::TEXT).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if confirm {
+            self.actions.push(Action::ImportSettings);
+        } else if close || modal.should_close() {
+            self.import = None;
         }
     }
 
@@ -918,6 +2003,227 @@ impl App {
             }
         }
     }
+
+    /// While a long operation runs: a modal with a spinner, so the window stays responsive but nothing else starts.
+    fn job_modal(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else { return };
+        let frame = egui::Frame::new()
+            .fill(theme::SURFACE)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(24))
+            .shadow(Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(160) });
+        egui::Modal::new(Id::new("job")).frame(frame).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(20.0).color(theme::ACCENT));
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&job.title).font(FontId::new(15.0, theme::semibold())).color(theme::TEXT));
+                    let hint = match &job.kind {
+                        JobKind::Setup(_) => "Windows may ask for administrator rights.".to_owned(),
+                        JobKind::Translation(_, progress, _) => progress_text(&progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner())),
+                        JobKind::Install(..) => "Copying files…".to_owned(),
+                    };
+                    ui.label(RichText::new(hint).size(12.5).color(theme::MUTED));
+                });
+            });
+        });
+    }
+
+    /// The translation as a compact `<icon> EN` button beside the gear, tinted by its state (muted: not installed,
+    /// green: installed, amber: an update is available); the tooltip says which. True when clicked.
+    fn translation_button(&self, ui: &mut Ui) -> bool {
+        let (color, hint) = match &self.translation.installed {
+            None => (theme::MUTED, "English translation: not installed. Click to install it".to_owned()),
+            Some(installed) if self.translation.update_available() => {
+                (theme::AMBER, format!("English translation {}: a newer one is on GitHub. Click to update", installed.short_commit()))
+            }
+            Some(installed) => (
+                theme::GREEN,
+                format!(
+                    "English translation {} ({}), installed {}. Click to change the version or remove it",
+                    installed.short_commit(),
+                    installed.version.as_setting(),
+                    installed.date()
+                ),
+            ),
+        };
+        let label = RichText::new(format!("{} EN", icon::TRANSLATE)).size(13.5).color(color);
+        let button = egui::Button::new(label).fill(theme::SURFACE).corner_radius(CornerRadius::same(8));
+        let response = ui.add_enabled(!self.running(), button);
+        response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).on_disabled_hover_text("Close the game first").clicked()
+    }
+
+    /// Install, update or remove the translation. One sentence and the status up front; the repository and version
+    /// wait under Advanced (closed unless they differ from the default), and only the main action is coloured.
+    fn translation_dialog(&mut self, ctx: &egui::Context) {
+        if !self.translation_dialog {
+            return;
+        }
+        let installed = self.translation.installed.clone();
+        let installed = installed.as_ref();
+        let update = self.translation.update_available();
+        let mut close = false;
+        let mut run = None;
+        let frame = egui::Frame::new()
+            .fill(theme::SURFACE)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(24))
+            .shadow(Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(160) });
+        let modal = egui::Modal::new(Id::new("translation")).frame(frame).show(ctx, |ui| {
+            ui.set_width(400.0);
+            let title = match installed {
+                None => "Translate the game",
+                Some(_) => "Translation",
+            };
+            ui.label(RichText::new(title).font(FontId::new(17.0, theme::semibold())).color(theme::TEXT));
+            ui.add_space(6.0);
+            let (status, color) = match installed {
+                None => ("Not installed".to_owned(), theme::MUTED),
+                Some(_) if update => (format!("{}  Update available", icon::ARROW_CIRCLE_UP), theme::AMBER),
+                Some(installed) => (format!("{}  Installed · up to date · {}", icon::CHECK_CIRCLE, installed.short_commit()), theme::GREEN),
+            };
+            ui.label(RichText::new(status).size(13.0).color(color));
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(RichText::new("Fan translation by llchrisll (").size(13.5).color(theme::SOFT));
+                ui.hyperlink_to(RichText::new("ROenglishRE").size(13.5), Repository::default().url());
+                ui.label(RichText::new("), downloaded from GitHub.").size(13.5).color(theme::SOFT));
+                ui.label(RichText::new(format!("  {}", icon::INFO)).size(13.5).color(theme::MUTED)).on_hover_text(
+                    "Turns on ReadDataFolderFirst, CustomPaths and LuaOverrides.\nYour files it replaces are backed up and restored on Remove.\nclientinfo.xml and DATA.INI are never touched.",
+                );
+            });
+            ui.add_space(12.0);
+            let custom = self.translation.repository().map_or(true, |repository| !repository.is_default())
+                || !matches!(&self.translation.choice, Version::Pinned(sha) if sha == translation::RECOMMENDED);
+            egui::CollapsingHeader::new(RichText::new("Advanced").size(12.5).color(theme::MUTED))
+                .id_salt("translation-advanced")
+                .default_open(custom)
+                .show(ui, |ui| {
+                    self.repository_field(ui, ctx);
+                    if !self.translation.repository().is_ok_and(|repository| repository.is_folder()) {
+                        self.version_picker(ui);
+                    }
+                });
+            if self.needs_elevation {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("{}  Run RO Plugins as administrator: this folder is not writable.", icon::WARNING)).size(12.5).color(theme::AMBER));
+            }
+            ui.add_space(18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = match installed {
+                    None => "Install",
+                    Some(_) => "Update",
+                };
+                let repository = self.translation.repository();
+                let button = ui.add_enabled(repository.is_ok(), theme::primary(label)).on_hover_cursor(CursorIcon::PointingHand);
+                if let (true, Ok(repository)) = (button.clicked(), repository) {
+                    run = Some(Some((Mode::Install, repository, self.translation.choice.clone())));
+                }
+                if theme::quiet_button(ui, "Cancel", theme::MUTED, theme::TEXT).clicked() {
+                    close = true;
+                }
+                if installed.is_some() {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let remove = theme::quiet_button(ui, "Remove", theme::MUTED, theme::RED);
+                        if remove.on_hover_text("Delete its files and put yours back").clicked() {
+                            run = Some(None);
+                        }
+                    });
+                }
+            });
+        });
+        if run.is_some() || close || modal.should_close() {
+            self.translation_dialog = false;
+        }
+        if let Some(request) = run {
+            self.actions.push(Action::RunTranslation(request));
+        }
+    }
+
+    /// The repository: llchrisll's by default, or any GitHub repository laid out the same way, as its git URL. A new
+    /// valid URL reloads the version list for it.
+    fn repository_field(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let mut done = false;
+        ui.label(RichText::new("Repository").size(12.5).color(theme::MUTED));
+        ui.horizontal(|ui| {
+            let hint = "https://github.com/owner/name.git";
+            let width = ui.available_width() - 64.0;
+            let field = ui.add(egui::TextEdit::singleline(&mut self.translation.repository_text).desired_width(width).hint_text(hint));
+            done = field.lost_focus();
+            if theme::quiet_button(ui, "Reset", theme::MUTED, theme::TEXT).on_hover_text(Repository::default().git_url()).clicked() {
+                self.translation.repository_text = Repository::default().git_url();
+                done = true;
+            }
+        });
+        // Asked when the field is left (Enter or a click elsewhere), not per keystroke: GitHub allows 60 anonymous
+        // calls an hour.
+        match self.translation.repository() {
+            Ok(repository) if done && self.translation.fetched_for.as_ref() != Some(&repository) => {
+                // `recommended` is ROenglishRE's commit: elsewhere, start from the newest.
+                if !repository.is_default() && matches!(&self.translation.choice, Version::Pinned(sha) if sha == translation::RECOMMENDED) {
+                    self.translation.choice = Version::Latest;
+                }
+                self.translation.fetch(ctx, repository, None);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                ui.label(RichText::new("Use a GitHub git URL or a folder on this PC").size(12.0).color(theme::AMBER));
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    /// The version to install: Recommended (ROenglishRE's, tested with this client), Latest, or one of the recent
+    /// commits of the chosen repository by date.
+    fn version_picker(&mut self, ui: &mut Ui) {
+        let commits = self.translation.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone().unwrap_or_default();
+        let error = self.translation.fetch_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        let default = self.translation.repository().is_ok_and(|repository| repository.is_default());
+        let describe = |version: &Version| match version {
+            Version::Latest => "Latest".to_owned(),
+            Version::Pinned(sha) if sha == translation::RECOMMENDED => "Recommended".to_owned(),
+            Version::Pinned(sha) => match commits.iter().find(|commit| commit.sha.starts_with(sha.as_str())) {
+                Some(commit) => format!("{} · {}", commit.date, commit.title),
+                None => sha[..sha.len().min(7)].to_owned(),
+            },
+        };
+        let recommended = Version::Pinned(translation::RECOMMENDED.to_owned());
+        ui.label(RichText::new("Version").size(12.5).color(theme::MUTED));
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("translation_version")
+                .width(ui.available_width())
+                .selected_text(describe(&self.translation.choice))
+                .show_ui(ui, |ui| {
+                    let choice = &mut self.translation.choice;
+                    if default {
+                        ui.selectable_value(choice, recommended.clone(), describe(&recommended));
+                    }
+                    ui.selectable_value(choice, Version::Latest, describe(&Version::Latest));
+                    if commits.is_empty() && error.is_none() {
+                        ui.label(RichText::new("Loading the list from GitHub…").size(12.5).color(theme::MUTED));
+                    }
+                    ui.separator();
+                    for commit in &commits {
+                        let version = Version::Pinned(commit.sha.clone());
+                        let label = format!("{} · {} · {}", commit.date, &commit.sha[..7], commit.title);
+                        ui.selectable_value(choice, version, label);
+                    }
+                });
+        });
+        // Only what needs attention: a GitHub error, or the risk of leaving the tested version.
+        let note = match error {
+            Some(why) => Some(why),
+            None if default && !matches!(&self.translation.choice, Version::Pinned(sha) if sha == translation::RECOMMENDED) => {
+                Some("Only Recommended is tested with this client.".to_owned())
+            }
+            None => None,
+        };
+        if let Some(note) = note {
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::AMBER)).wrap());
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -930,7 +2236,16 @@ impl eframe::App for App {
             self.game = game;
             self.reload();
         }
-        self.keyboard(&ctx);
+        self.finish_job();
+        // "Saved" ticks fade out; errors stay until the row is saved again.
+        let now = Instant::now();
+        self.feedback.retain(|_, f| f.error.is_some() || now.duration_since(f.at) < SAVED_FOR);
+        if self.feedback.values().any(|f| f.error.is_none()) {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if self.job.is_none() {
+            self.keyboard(&ctx);
+        }
 
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(theme::CHROME).inner_margin(Margin { left: 16, right: 12, top: 10, bottom: 10 }))
@@ -947,15 +2262,19 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(Margin { left: 36, right: 36, top: 28, bottom: 32 }).show(ui, |ui| {
-                    ui.set_max_width(CONTENT_WIDTH);
                     if self.snapshot.is_none() {
-                        empty_state(ui, icon::FOLDER, "Choose your game folder", "Pick the folder that holds the game exe to see and manage its plugins.");
+                        // No plugin list beside it: centred in the whole window, not in the detail column.
+                        empty_state(ui, icon::FOLDER, "Choose your game executable", "Pick the game exe to see and manage the plugins of its folder.");
                         ui.vertical_centered(|ui| {
-                            if ui.add(theme::primary("Choose game folder")).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                self.actions.push(Action::PickClient);
+                            if ui.add(theme::primary("Choose game executable")).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                self.actions.push(Action::PickExe);
                             }
                         });
-                    } else if matches!(self.page, Page::Install(_)) {
+                        return;
+                    }
+                    ui.set_max_width(CONTENT_WIDTH);
+                    self.banners(ui);
+                    if matches!(self.page, Page::Install(_)) {
                         self.install_page(ui);
                     } else {
                         self.details(ui);
@@ -965,7 +2284,11 @@ impl eframe::App for App {
         });
 
         self.uninstall_dialog(&ctx);
+        self.import_dialog(&ctx);
+        self.setup_dialog(&ctx);
+        self.translation_dialog(&ctx);
         self.show_toast(&ctx);
+        self.job_modal(&ctx);
 
         for action in std::mem::take(&mut self.actions) {
             self.apply(action);
@@ -975,7 +2298,10 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(KEY_CLIENT, self.client.to_string_lossy().into_owned());
+        storage.set_string(KEY_CLIENT_EXE, self.exe.to_string_lossy().into_owned());
         storage.set_string(KEY_BUILD, self.build.to_string_lossy().into_owned());
+        storage.set_string(KEY_SHOW, self.show.key().to_owned());
+        storage.set_string(KEY_SEEN, self.seen.iter().cloned().collect::<Vec<_>>().join("\n"));
     }
 }
 
@@ -996,14 +2322,78 @@ fn status_hint(health: &Health) -> String {
     }
 }
 
-/// One list row: status dot, name, version, switch. The switch is registered after the row, so it gets its click.
-fn plugin_row(ui: &mut Ui, snapshot: &Snapshot, name: &str, selected: bool, running: bool) -> Option<Action> {
+/// The tooltip of the recommended mark.
+const RECOMMENDED_HINT: &str = "Recommended: needed for a private-server client to start and connect (turned on by setup)";
+
+/// The opacity of a "Saved" tick `at` old: full, then fading over the last half of [`SAVED_FOR`].
+fn saved_alpha(at: Instant, now: Instant) -> f32 {
+    let age = now.duration_since(at).as_secs_f32() / SAVED_FOR.as_secs_f32();
+    ((1.0 - age) * 2.0).clamp(0.0, 1.0)
+}
+
+/// The inline result of a save, laid out right to left beside its control: a fading "✓ Saved", or the error in red.
+fn save_feedback(ui: &mut Ui, feedback: Option<&Feedback>) {
+    let Some(feedback) = feedback else { return };
+    match &feedback.error {
+        Some(error) => {
+            ui.add(egui::Label::new(RichText::new(format!("{}  {error}", icon::WARNING_CIRCLE)).size(12.5).color(theme::RED)).wrap());
+        }
+        None => {
+            let alpha = saved_alpha(feedback.at, Instant::now());
+            ui.label(RichText::new(format!("{}  Saved", icon::CHECK)).size(12.5).color(theme::GREEN.gamma_multiply(alpha)));
+        }
+    }
+}
+
+/// Draws one line of text left-centered at `origin`, the byte range `mark` in white on an accent pill; returns its
+/// size.
+fn marked_text(painter: &egui::Painter, origin: egui::Pos2, text: String, mark: Option<&std::ops::Range<usize>>, font: FontId, ink: Color32) -> Vec2 {
+    let (galley, pill) = match mark {
+        None => (painter.layout_no_wrap(text, font, ink), None),
+        Some(mark) => {
+            let mut job = egui::text::LayoutJob::default();
+            let format = |color| egui::text::TextFormat::simple(font.clone(), color);
+            job.append(&text[..mark.start], 0.0, format(ink));
+            job.append(&text[mark.clone()], 0.0, format(Color32::WHITE));
+            job.append(&text[mark.end..], 0.0, format(ink));
+            let galley = painter.layout_job(job);
+            let at = |byte: usize| egui::text::CCursor::new(text[..byte].chars().count());
+            let (left, right) = (galley.pos_from_cursor(at(mark.start)), galley.pos_from_cursor(at(mark.end)));
+            (galley, Some(Rect::from_min_max(left.min, right.max).expand2(Vec2::new(2.0, 0.0))))
+        }
+    };
+    let origin = origin - Vec2::new(0.0, galley.size().y / 2.0);
+    if let Some(pill) = pill {
+        painter.rect_filled(pill.translate(origin.to_vec2()), CornerRadius::same(4), theme::ACCENT_FILL);
+    }
+    let size = galley.size();
+    painter.galley(origin, galley, ink);
+    size
+}
+
+/// One list row: name (the search match marked), the recommended star, a problem icon only when something is wrong
+/// (its tooltip says what), the inline "Saved" tick, the switch, and an excerpt of the description when only the
+/// description matched. The switch is registered after the row, so it gets its click.
+fn plugin_row(ui: &mut Ui, snapshot: &Snapshot, name: &str, hit: &Hit, selected: bool, running: bool, saved: f32) -> Option<Action> {
     let health = &snapshot.health[name];
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+    let excerpt = match (&hit.name, &hit.description, snapshot.found.get(name)) {
+        (None, Some(range), Some(manifest)) => Some(search::excerpt(&manifest.description, range.clone())),
+        _ => None,
+    };
+    let height = if excerpt.is_some() { 58.0 } else { 40.0 };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
     let active = ui.ctx().animate_bool_with_time(response.id.with("selected"), selected, 0.12);
     let has_switch = snapshot.found.contains_key(name);
-    let switch = Rect::from_center_size(egui::pos2(rect.right() - 28.0, rect.center().y), Vec2::new(32.0, 18.0));
+    let line = if excerpt.is_some() { rect.top() + 18.0 } else { rect.center().y };
+    let switch = Rect::from_center_size(egui::pos2(rect.right() - 28.0, line), Vec2::new(32.0, 18.0));
+    let marks_right = if has_switch { switch.left() - 8.0 } else { rect.right() - 12.0 };
+    // A problem: an icon in the tone's colour (never colour alone), right before the switch.
+    let problem = health.needs_attention().then(|| {
+        let glyph = if health.tone == Tone::Bad { icon::WARNING_OCTAGON } else { icon::WARNING };
+        (glyph, theme::tone_color(health.tone), Rect::from_center_size(egui::pos2(marks_right - 9.0, line), Vec2::splat(18.0)))
+    });
+    let recommended = snapshot.is_recommended(name);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -1013,16 +2403,25 @@ fn plugin_row(ui: &mut Ui, snapshot: &Snapshot, name: &str, selected: bool, runn
             let bar = Rect::from_center_size(egui::pos2(rect.left() + 1.5, rect.center().y), Vec2::new(3.0, 18.0 * active));
             painter.rect_filled(bar, CornerRadius::same(2), theme::ACCENT);
         }
-        status_dot(painter, egui::pos2(rect.left() + 18.0, rect.center().y), health.tone);
-        let ink = if health.tone == Tone::Off { theme::MUTED } else { theme::TEXT };
-        let title = painter.layout_no_wrap(name.to_owned(), FontId::new(13.5, theme::semibold()), ink);
-        let text_right = if has_switch { switch.left() - 10.0 } else { rect.right() - 12.0 };
+        let ink = if has_switch && snapshot.is_off(name) { theme::MUTED } else { theme::TEXT };
+        let mut text_right = problem.map_or(marks_right, |(_, _, at)| at.left() - 4.0);
+        if saved > 0.0 {
+            let tick = egui::pos2(text_right - 8.0, line);
+            painter.text(tick, Align2::CENTER_CENTER, icon::CHECK, FontId::proportional(13.0), theme::GREEN.gamma_multiply(saved));
+            text_right -= 18.0;
+        }
+        if let Some((glyph, color, at)) = problem {
+            painter.text(at.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), color);
+        }
         let clipped = painter.with_clip_rect(Rect::from_min_max(rect.min, egui::pos2(text_right, rect.bottom())));
-        let origin = egui::pos2(rect.left() + 32.0, rect.center().y - title.size().y / 2.0);
-        let after = origin.x + title.size().x + 8.0;
-        clipped.galley(origin, title, ink);
-        if let Some(manifest) = snapshot.found.get(name) {
-            clipped.text(egui::pos2(after, rect.center().y + 0.5), Align2::LEFT_CENTER, manifest.version.to_string(), FontId::proportional(12.0), theme::FAINT);
+        let left = rect.left() + 14.0;
+        let title = marked_text(&clipped, egui::pos2(left, line), name.to_owned(), hit.name.as_ref(), FontId::new(13.5, theme::semibold()), ink);
+        if recommended {
+            clipped.text(egui::pos2(left + title.x + 6.0, line), Align2::LEFT_CENTER, icon::STAR, FontId::proportional(12.0), theme::ACCENT);
+        }
+        if let Some((text, range)) = excerpt {
+            let clipped = painter.with_clip_rect(Rect::from_min_max(rect.min, egui::pos2(rect.right() - 12.0, rect.bottom())));
+            marked_text(&clipped, egui::pos2(left, rect.bottom() - 14.0), text, Some(&range), FontId::proportional(12.0), theme::MUTED);
         }
     }
 
@@ -1035,11 +2434,43 @@ fn plugin_row(ui: &mut Ui, snapshot: &Snapshot, name: &str, selected: bool, runn
             action = Some(Action::SetOff(name.to_owned(), !on));
         }
     }
-    let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(status_hint(health));
+    if let Some((_, _, at)) = problem {
+        ui.interact(at, ui.id().with(("problem", name)), Sense::hover()).on_hover_text(status_hint(health));
+    }
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let response = if recommended { response.on_hover_text(RECOMMENDED_HINT) } else { response };
     if response.clicked() && action.is_none() {
         action = Some(Action::Select(name.to_owned()));
     }
     action
+}
+
+/// A category of the plugin list: caret, name, `on/total`. A category with plugins turned on has a brighter name and an
+/// accent count pill, so the ones in use stand out. Returns whether it was clicked (only when `foldable`).
+fn category_header(ui: &mut Ui, title: &str, on: usize, total: usize, open: bool, foldable: bool) -> bool {
+    let sense = if foldable { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), sense);
+    if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), foldable && response.hovered(), 0.12);
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), theme::ROW_HOVER.gamma_multiply(hover));
+        let rest = if on > 0 { theme::TEXT } else { theme::MUTED };
+        let ink = theme::lerp_color(rest, theme::TEXT, hover);
+        let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        painter.text(egui::pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, caret, FontId::proportional(11.5), theme::FAINT);
+        let label = painter.layout_no_wrap(title.to_owned(), FontId::new(12.5, theme::semibold()), ink);
+        let x = rect.left() + 28.0;
+        let after = x + label.size().x + 8.0;
+        painter.galley(egui::pos2(x, rect.center().y - label.size().y / 2.0), label, ink);
+        let count = painter.layout_no_wrap(format!("{on}/{total}"), FontId::proportional(11.5), if on > 0 { theme::ACCENT } else { theme::FAINT });
+        let pill = Rect::from_min_size(egui::pos2(after, rect.center().y - 9.0), Vec2::new(count.size().x + 12.0, 18.0));
+        if on > 0 {
+            painter.rect_filled(pill, CornerRadius::same(9), theme::ACCENT.gamma_multiply(0.14));
+        }
+        painter.galley(egui::pos2(pill.left() + 6.0, rect.center().y - count.size().y / 2.0), count, theme::FAINT);
+    }
+    let response = response.on_hover_text(format!("{on} of {total} turned on"));
+    foldable && response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 /// One row of the install list; returns whether it was clicked.
@@ -1120,6 +2551,41 @@ fn notice(ui: &mut Ui, glyph: &str, color: Color32, text: &str) {
     });
 }
 
+/// Why the plugin files can't be used, in plain words: what is wrong with the folder, then what to do.
+/// The exact path stays under Details ("From").
+fn missing_build(build: &Path) -> (&'static str, &'static str) {
+    const HINT: &str = "Choose the \"plugins-build\" folder that came with RO Plugins, or a plugin build folder.";
+    if build.as_os_str().is_empty() {
+        ("No plugin files folder is chosen.", HINT)
+    } else if !build.is_dir() {
+        ("The plugin files folder no longer exists.", "It may have been moved or deleted. Choose where the plugin files are now.")
+    } else {
+        ("This folder doesn't contain the plugin files.", HINT)
+    }
+}
+
+/// Two equal tiles joined by an arrow: what the game is now, and what it becomes. Same size, centred icon and label:
+/// one simple shape to read, the "after" tile set apart by the accent alone.
+fn before_after(ui: &mut Ui, before: (&str, &str, Color32), after: (&str, &str, Color32)) {
+    let arrow = 48.0;
+    let width = ((ui.available_width() - arrow) / 2.0).floor();
+    let height = 96.0;
+    let tile = |ui: &mut Ui, (glyph, label, color): (&str, &str, Color32)| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let painter = ui.painter();
+        painter.rect(rect, CornerRadius::same(12), color.gamma_multiply(0.08), Stroke::new(1.0, color.gamma_multiply(0.5)), StrokeKind::Inside);
+        painter.text(rect.center() - Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, glyph, FontId::proportional(30.0), color);
+        painter.text(rect.center() + Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, label, FontId::new(14.0, theme::semibold()), theme::TEXT);
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        tile(ui, before);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(arrow, height), Sense::hover());
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::ARROW_RIGHT, FontId::proportional(22.0), theme::MUTED);
+        tile(ui, after);
+    });
+}
+
 fn empty_state(ui: &mut Ui, glyph: &str, title: &str, text: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(72.0);
@@ -1131,10 +2597,343 @@ fn empty_state(ui: &mut Ui, glyph: &str, title: &str, text: &str) {
     });
 }
 
+/// A translation sync's progress for the job modal.
+fn progress_text(progress: &Progress) -> String {
+    if progress.to_extract > 0 {
+        format!("Copying files: {} of {}", progress.extracted, progress.to_extract)
+    } else if progress.downloaded == 0 {
+        "Contacting GitHub…".to_owned()
+    } else {
+        match progress.total {
+            Some(total) => format!("Downloading: {} of {}", human_size(progress.downloaded), human_size(total)),
+            None => format!("Downloading: {}", human_size(progress.downloaded)),
+        }
+    }
+}
+
+/// The toast after a translation job: what happened and every setting it changed, from the core's report.
+fn translation_summary(mode: Option<Mode>, report: &[String]) -> String {
+    let changes: Vec<&str> = report
+        .iter()
+        .map(String::as_str)
+        .filter(|line| line.contains(" turned on") || line.starts_with("CustomPaths ") && line.contains(" set to "))
+        .map(|line| line.split(';').next().unwrap_or(line))
+        .collect();
+    let headline = match mode {
+        None => "English translation removed; plugin settings stay".to_owned(),
+        Some(_) => report
+            .iter()
+            .find(|line| line.starts_with("translation "))
+            .map_or_else(|| "English translation installed".to_owned(), |line| sentence(line)),
+    };
+    if changes.is_empty() { headline } else { format!("{headline}. Changed: {}", changes.join(", ")) }
+}
+
 fn human_size(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
         b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / 1024.0),
         b => format!("{b} B"),
     }
+}
+
+/// What a setting field did this frame.
+enum Edit {
+    None,
+    /// Changed, still being edited (text being typed, a slider being dragged).
+    Draft,
+    /// Changed and finished: write it.
+    Commit,
+    /// Back to the default: remove the file's `value`.
+    Reset,
+    /// Open the path picker (for a list element when `Some`).
+    Pick(Option<usize>),
+}
+
+impl Edit {
+    /// A text or number input: a draft while it has focus or is dragged, written when left.
+    fn of(response: &egui::Response) -> Edit {
+        if response.lost_focus() || response.drag_stopped() {
+            Edit::Commit
+        } else if response.changed() {
+            if response.has_focus() || response.dragged() { Edit::Draft } else { Edit::Commit }
+        } else {
+            Edit::None
+        }
+    }
+
+    /// Keeps the first thing that happened.
+    fn or(&mut self, other: Edit) {
+        if matches!(self, Edit::None) {
+            *self = other;
+        }
+    }
+}
+
+/// Opens the file or folder dialog of a path setting.
+fn pick(kind: &PathKind, client: &Path, label: &str) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(label);
+    if client.is_dir() {
+        dialog = dialog.set_directory(client);
+    }
+    if kind.directory {
+        return dialog.pick_folder();
+    }
+    if !kind.filter.is_empty() {
+        let extensions: Vec<&str> = kind.filter.iter().map(|f| f.rsplit('.').next().unwrap_or(f)).collect();
+        dialog = dialog.add_filter(kind.filter.join(", "), &extensions);
+    }
+    dialog.pick_file()
+}
+
+fn text_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
+    ui.add(egui::TextEdit::singleline(text).margin(Margin::symmetric(8, 5)).desired_width(width))
+}
+
+/// A path input with its picker button.
+fn path_field(ui: &mut Ui, text: &mut String, kind: &PathKind, width: f32) -> (egui::Response, bool) {
+    let hint = if kind.directory { "Choose a folder" } else { "Choose a file" };
+    let picked = ui.button(icon::FOLDER_OPEN).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked();
+    (text_field(ui, text, width - 44.0), picked)
+}
+
+fn int_field(ui: &mut Ui, value: &mut i64, min: Option<i64>, max: Option<i64>) -> egui::Response {
+    let range = min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX);
+    ui.add(egui::DragValue::new(value).range(range).speed(1.0))
+}
+
+/// One setting: label (with a marker when it differs from its default), description, the inline save result, a reset
+/// button on changed rows, its control by type, and the error of an invalid value in the file.
+fn setting_field(ui: &mut Ui, setting: &Setting, value: &mut Value, enabled: bool, feedback: Option<&Feedback>) -> Edit {
+    let mut edit = Edit::None;
+    let changed = setting.is_changed();
+    egui::Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(24.0);
+                // The text wraps in what the controls on the right leave, so a long description never runs under them.
+                let controls = match &setting.kind {
+                    Kind::Bool => 40.0,
+                    Kind::Float { min: Some(_), max: Some(_), .. } => 160.0 + 70.0,
+                    Kind::Path(_) | Kind::String => 300.0,
+                    Kind::List(_) | Kind::Enum(_) => 0.0,
+                    _ => 120.0,
+                } + 38.0;
+                let text_width = (ui.available_width() - controls - 24.0).max(160.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(text_width);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(&setting.label).color(theme::TEXT)).on_hover_text(format!("{} ({})", setting.key, setting.kind.name()));
+                        if changed {
+                            ui.label(RichText::new(format!("{} Changed", icon::DOT_OUTLINE)).size(11.5).color(theme::ACCENT))
+                                .on_hover_text(format!("Differs from the default {}", setting.default));
+                        }
+                        if let Some(Feedback { error: None, at }) = feedback {
+                            let alpha = saved_alpha(*at, Instant::now());
+                            ui.label(RichText::new(format!("{}  Saved", icon::CHECK)).size(12.0).color(theme::GREEN.gamma_multiply(alpha)));
+                        }
+                    });
+                    if !setting.description.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&setting.description).size(12.5).color(theme::MUTED)).wrap());
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let control = match (&setting.kind, &mut *value) {
+                        (Kind::Bool, Value::Bool(on)) => {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::hover());
+                            if theme::toggle(ui, rect, ui.id().with(("setting", &setting.key)), on, enabled).changed() { Edit::Commit } else { Edit::None }
+                        }
+                        (Kind::Int { min, max }, Value::Int(number)) => Edit::of(&int_field(ui, number, *min, *max)),
+                        (Kind::Float { min: Some(min), max: Some(max), step }, Value::Float(number)) => {
+                            // Right to left: the slider, then its number box on its left.
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(160.0, 22.0), Sense::hover());
+                            let id = ui.id().with(("setting", &setting.key));
+                            let slid = theme::slider(ui, rect, id, number, *min..=*max, *step, enabled);
+                            let decimals = if step.is_some_and(|s| s.fract() == 0.0) { 0 } else { 2 };
+                            let typed = ui.add(egui::DragValue::new(number).range(*min..=*max).fixed_decimals(decimals).speed(step.unwrap_or(0.1)));
+                            if slid.drag_stopped() || (slid.clicked() && slid.changed()) || (slid.changed() && !slid.dragged()) {
+                                Edit::Commit
+                            } else if slid.changed() {
+                                Edit::Draft
+                            } else {
+                                Edit::of(&typed)
+                            }
+                        }
+                        (Kind::Float { min, max, step }, Value::Float(number)) => {
+                            let range = min.unwrap_or(f64::MIN)..=max.unwrap_or(f64::MAX);
+                            Edit::of(&ui.add(egui::DragValue::new(number).range(range).speed(step.unwrap_or(0.1))))
+                        }
+                        (Kind::String, Value::Str(text)) => Edit::of(&text_field(ui, text, 260.0)),
+                        (Kind::Path(kind), Value::Str(text)) => {
+                            let (response, picked) = path_field(ui, text, kind, 300.0);
+                            if picked { Edit::Pick(None) } else { Edit::of(&response) }
+                        }
+                        _ => Edit::None,
+                    };
+                    edit.or(control);
+                    // Left of the control, in a slot that is always reserved, so the control never moves.
+                    let slot = Vec2::new(30.0, 24.0);
+                    if changed {
+                        ui.allocate_ui(slot, |ui| {
+                            if theme::quiet_button(ui, icon::ARROW_COUNTER_CLOCKWISE, theme::MUTED, theme::ACCENT).on_hover_text(format!("Reset to the default {}", setting.default)).clicked() {
+                                edit = Edit::Reset;
+                            }
+                        });
+                    } else if !matches!(setting.kind, Kind::List(_) | Kind::Enum(_)) {
+                        ui.allocate_exact_size(slot, Sense::hover());
+                    }
+                });
+            });
+            if let (Kind::List(element), Value::List(items)) = (&setting.kind, &mut *value) {
+                ui.add_space(6.0);
+                edit.or(list_editor(ui, element, items));
+            }
+            if let (Kind::Enum(choices), Value::Str(chosen)) = (&setting.kind, &mut *value) {
+                ui.add_space(8.0);
+                edit.or(choice_list(ui, choices, chosen, enabled));
+            }
+            if let Some(why) = &setting.error {
+                ui.add_space(4.0);
+                let text = format!("{}  The value in the file is invalid ({why}); the default {} is used.", icon::WARNING, setting.default);
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme::RED)).wrap());
+            }
+            if let Some(Feedback { error: Some(error), .. }) = feedback {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(format!("{}  Not saved: {error}", icon::WARNING_CIRCLE)).size(12.5).color(theme::RED)).wrap());
+            }
+        });
+    });
+    edit
+}
+
+/// The choices of an enum, all visible at once so nothing has to be opened or remembered. With a description on any
+/// choice: one card per choice, stacked, its label over its description, so each value sits next to what it does.
+/// Without (short labels such as symbols or charsets): compact chips that wrap, which keep a long list in a glance.
+fn choice_list(ui: &mut Ui, choices: &[Choice], chosen: &mut String, enabled: bool) -> Edit {
+    let mut edit = Edit::None;
+    let described = choices.iter().any(|choice| !choice.description.is_empty());
+    let mut pick = |ui: &mut Ui, choice: &Choice, width: Option<f32>| {
+        if choice_card(ui, choice, *chosen == choice.value, enabled, width).clicked() && *chosen != choice.value {
+            *chosen = choice.value.clone();
+            edit = Edit::Commit;
+        }
+    };
+    if described {
+        let width = ui.available_width().min(620.0);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for choice in choices {
+            pick(ui, choice, Some(width));
+        }
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+            for choice in choices {
+                pick(ui, choice, None);
+            }
+        });
+    }
+    edit
+}
+
+/// One choice: a radio mark, the label and, when it has one, the description under it in muted text, in a bordered
+/// card that takes the accent when selected. `width` fixes the card's width (the description wraps in it); `None`
+/// fits the label.
+fn choice_card(ui: &mut Ui, choice: &Choice, selected: bool, enabled: bool, width: Option<f32>) -> egui::Response {
+    let padding = Vec2::new(12.0, 8.0);
+    let mark = 14.0;
+    let gap = 10.0;
+    let painter = ui.painter().clone();
+    let label_font = FontId::new(13.5, if selected { theme::semibold() } else { egui::FontFamily::Proportional });
+    let label = painter.layout_no_wrap(choice.label.clone(), label_font, if selected { theme::TEXT } else { theme::SOFT });
+    let text_width = width.map_or(label.size().x, |width| width - padding.x * 2.0 - mark - gap);
+    let description = (!choice.description.is_empty())
+        .then(|| painter.layout(choice.description.clone(), FontId::proportional(12.5), theme::MUTED, text_width.max(80.0)));
+    let text_height = label.size().y + description.as_ref().map_or(0.0, |galley| 2.0 + galley.size().y);
+    let size = Vec2::new(width.unwrap_or(padding.x * 2.0 + mark + gap + label.size().x), padding.y * 2.0 + text_height);
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let response = response.on_hover_text(&choice.value);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, selected, &choice.label));
+    if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), enabled && response.hovered(), 0.12);
+        let fill = if selected { theme::ACCENT_FILL.gamma_multiply(0.16) } else { theme::lerp_color(theme::FIELD, theme::SURFACE_HOVER, hover) };
+        let border = if selected { theme::ACCENT } else { theme::lerp_color(theme::DIVIDER, theme::FAINT, hover) };
+        let dim = |color: Color32| if enabled { color } else { color.gamma_multiply(0.5) };
+        painter.rect(rect, CornerRadius::same(8), dim(fill), Stroke::new(1.0, dim(border)), StrokeKind::Inside);
+        let center = egui::pos2(rect.left() + padding.x + mark / 2.0, rect.top() + padding.y + label.size().y / 2.0);
+        painter.circle_stroke(center, mark / 2.0 - 0.75, Stroke::new(1.5, dim(if selected { theme::ACCENT } else { theme::MUTED })));
+        if selected {
+            painter.circle_filled(center, 3.5, dim(theme::ACCENT));
+        }
+        let text_left = rect.left() + padding.x + mark + gap;
+        let label_height = label.size().y;
+        painter.galley(egui::pos2(text_left, rect.top() + padding.y), label, dim(theme::TEXT));
+        if let Some(galley) = description {
+            painter.galley(egui::pos2(text_left, rect.top() + padding.y + label_height + 2.0), galley, dim(theme::MUTED));
+        }
+    }
+    if enabled { response.on_hover_cursor(CursorIcon::PointingHand) } else { response }
+}
+
+/// The rows of a list setting: each element's control, move up/down and remove, then Add.
+fn list_editor(ui: &mut Ui, element: &Element, items: &mut Vec<Value>) -> Edit {
+    let mut edit = Edit::None;
+    let mut moved: Option<(usize, usize)> = None;
+    let mut removed = None;
+    let count = items.len();
+    if count == 0 {
+        ui.label(RichText::new("Empty").size(12.5).color(theme::FAINT));
+    }
+    for (index, item) in items.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(format!("{}.", index + 1)).size(12.5).color(theme::FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::quiet_button(ui, icon::X, theme::MUTED, theme::RED).on_hover_text("Remove").clicked() {
+                    removed = Some(index);
+                }
+                if index + 1 < count && theme::quiet_button(ui, icon::ARROW_DOWN, theme::MUTED, theme::TEXT).on_hover_text("Move down").clicked() {
+                    moved = Some((index, index + 1));
+                }
+                if index > 0 && theme::quiet_button(ui, icon::ARROW_UP, theme::MUTED, theme::TEXT).on_hover_text("Move up").clicked() {
+                    moved = Some((index, index - 1));
+                }
+                let width = ui.available_width();
+                edit.or(match (element, item) {
+                    (Element::Int, Value::Int(number)) => Edit::of(&int_field(ui, number, None, None)),
+                    (Element::String, Value::Str(text)) => Edit::of(&text_field(ui, text, width)),
+                    (Element::Path(kind), Value::Str(text)) => {
+                        let (response, picked) = path_field(ui, text, kind, width);
+                        if picked { Edit::Pick(Some(index)) } else { Edit::of(&response) }
+                    }
+                    _ => Edit::None,
+                });
+            });
+        });
+    }
+    if let Some((from, to)) = moved {
+        items.swap(from, to);
+        edit = Edit::Commit;
+    }
+    if let Some(index) = removed {
+        items.remove(index);
+        edit = Edit::Commit;
+    }
+    ui.add_space(2.0);
+    if theme::quiet_button(ui, &format!("{}  Add", icon::PLUS), theme::ACCENT, theme::ACCENT).clicked() {
+        edit = match element {
+            Element::Path(_) => Edit::Pick(Some(count)),
+            Element::Int => {
+                items.push(Value::Int(0));
+                Edit::Commit
+            }
+            Element::String => {
+                items.push(Value::Str(String::new()));
+                Edit::Commit
+            }
+        };
+    }
+    edit
 }

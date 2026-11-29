@@ -60,6 +60,15 @@ pub fn install(ctx: &egui::Context) {
     for family in [FontFamily::Proportional, semibold(), FontFamily::Monospace] {
         fonts.families.entry(family).or_default().insert(1, "phosphor".into());
     }
+    // Inter has no Hangul, and settings quote Korean data paths (몸\body_…). Fall back to Windows' Korean UI font
+    // when it is there rather than embedding megabytes of CJK glyphs.
+    let windows = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from);
+    if let Ok(bytes) = std::fs::read(windows.join("Fonts").join("malgun.ttf")) {
+        fonts.font_data.insert("malgun".into(), FontData::from_owned(bytes).into());
+        for family in [FontFamily::Proportional, semibold(), FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("malgun".into());
+        }
+    }
     ctx.set_fonts(fonts);
 
     ctx.all_styles_mut(|style| {
@@ -77,6 +86,8 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.scroll.bar_width = 6.0;
         style.spacing.scroll.floating = true;
         style.interaction.selectable_labels = false;
+        // Every clickable widget (buttons, menu buttons, chips, links) shows the hand cursor while it can be clicked.
+        style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
         let v = &mut style.visuals;
         v.dark_mode = true;
@@ -131,6 +142,52 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
+/// A slider drawn in `rect`: a thin rounded rail, filled in white up to a small white knob ringed by the background,
+/// the rest of the rail dark. Drag or click to set `value` in `range`, snapped to `step`. Arrow keys step it while
+/// it has focus. Changed on every move; `drag_stopped` (or a click) marks the end of an edit.
+pub fn slider(ui: &mut Ui, rect: Rect, id: Id, value: &mut f64, range: std::ops::RangeInclusive<f64>, step: Option<f64>, enabled: bool) -> Response {
+    let mut response = ui.interact(rect, id, if enabled { Sense::click_and_drag() } else { Sense::hover() });
+    let (low, high) = (*range.start(), *range.end());
+    let knob = 6.0;
+    let rail = rect.x_range().shrink(knob);
+    let snap = |v: f64| {
+        let v = step.filter(|s| *s > 0.0).map_or(v, |s| low + ((v - low) / s).round() * s);
+        v.clamp(low, high)
+    };
+    let before = *value;
+    if enabled {
+        if let Some(pointer) = response.interact_pointer_pos().filter(|_| response.dragged() || response.clicked()) {
+            let t = ((pointer.x - rail.min) / rail.span().max(1.0)).clamp(0.0, 1.0) as f64;
+            *value = snap(low + t * (high - low));
+        }
+        if response.has_focus() {
+            let by = step.unwrap_or((high - low) / 100.0);
+            let (left, right) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+            if left || right {
+                *value = snap(*value + if right { by } else { -by });
+            }
+        }
+    }
+    if *value != before {
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::slider(enabled, *value, ""));
+    if ui.is_rect_visible(rect) {
+        let t = if high > low { ((*value - low) / (high - low)) as f32 } else { 0.0 };
+        let x = egui::lerp(rail.min..=rail.max, t);
+        let y = rect.center().y;
+        let painter = ui.painter();
+        let thickness = 4.0;
+        let full = Rect::from_x_y_ranges(rail.min..=rail.max, (y - thickness / 2.0)..=(y + thickness / 2.0));
+        painter.rect_filled(full, CornerRadius::same(255), Color32::from_rgb(0x36, 0x3b, 0x47));
+        let filled = if enabled { Color32::WHITE } else { Color32::from_gray(150) };
+        painter.rect_filled(Rect::from_x_y_ranges(rail.min..=x, full.y_range()), CornerRadius::same(255), filled);
+        let grow = if enabled && (response.hovered() || response.dragged()) { 1.0 } else { 0.0 };
+        painter.circle(egui::pos2(x, y), knob + grow, filled, Stroke::new(2.0, SURFACE));
+    }
+    if enabled { response.on_hover_cursor(CursorIcon::PointingHand) } else { response }
+}
+
 /// A switch drawn in `rect`; `on` flips when clicked. Register it after the row it sits on, so it gets the click.
 pub fn toggle(ui: &mut Ui, rect: Rect, id: Id, on: &mut bool, enabled: bool) -> Response {
     let mut response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
@@ -183,6 +240,16 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32) -> Response {
     response
 }
 
+/// A status chip that is also a button: the chip's tint and shape with a stroke and a trailing caret, so it reads as
+/// clickable next to the plain chips.
+pub fn chip_button(text: &str, color: Color32) -> egui::Button<'static> {
+    let ink = lerp_color(color, TEXT, 0.35);
+    egui::Button::new(egui::RichText::new(format!("{text}  {}", egui_phosphor::regular::CARET_RIGHT)).size(12.5).color(ink))
+        .fill(color.gamma_multiply(0.13))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.6)))
+        .corner_radius(CornerRadius::same(255))
+}
+
 /// A quiet section label.
 pub fn section(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).font(FontId::new(12.5, semibold())).color(MUTED));
@@ -195,6 +262,11 @@ pub fn primary(text: impl Into<String>) -> egui::Button<'static> {
         .fill(ACCENT_FILL)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
+}
+
+/// The plain, unfilled button of a secondary action beside the one primary button.
+pub fn secondary(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.into()).color(TEXT)).fill(SURFACE).corner_radius(CornerRadius::same(8))
 }
 
 /// The filled red button of a destructive confirmation.

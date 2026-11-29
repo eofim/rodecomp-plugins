@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use ro_plugins_core::manifest::{self, Manifest, Manifests, PluginJson};
+use ro_plugins_core::manifest::{self, Manifest, Manifests};
 use ro_plugins_core::ops::{Change, Client};
 use ro_plugins_core::resolve::{self, Prediction, State};
 use ro_plugins_core::semver::{Comparator, Op, Range, Version};
@@ -93,8 +93,22 @@ fn blocked_reason(found: &Manifests, predicted: &BTreeMap<String, Prediction>, n
     reason.to_owned()
 }
 
+/// Plugins blocked because `name` won a conflict over them (their reason is "conflicts with <name>").
+fn conflict_losers(predicted: &BTreeMap<String, Prediction>, name: &str) -> Vec<String> {
+    let reason = format!("conflicts with {name}");
+    predicted.iter().filter(|(_, p)| p.state == State::Disabled && p.reason == reason).map(|(n, _)| n.clone()).collect()
+}
+
 fn health(found: &Manifests, predicted: &BTreeMap<String, Prediction>, status: &Status, live: bool, name: &str) -> Health {
     let recorded = status.plugins.get(name);
+    let losers = conflict_losers(predicted, name);
+    if !losers.is_empty() && matches!(predicted[name].state, State::Loaded | State::FailedInit | State::Pending) {
+        return Health::new(
+            Tone::Warn,
+            "In conflict",
+            Some(format!("Loads, but conflicts with {}, which can't load while this one is on. Turn one off.", losers.join(", "))),
+        );
+    }
     match predicted[name].state {
         State::Off => {
             let still = live && recorded.is_some_and(|r| r.state == "loaded");
@@ -105,7 +119,7 @@ fn health(found: &Manifests, predicted: &BTreeMap<String, Prediction>, status: &
         State::Refused => Health::new(
             Tone::Bad,
             "Not accepted",
-            Some(format!("{name}.dll has no valid {name}.plugin file next to it, so the game ignores it.")),
+            Some(format!("{name}.dll has no valid {name}.toml file next to it, so the game ignores it.")),
         ),
         State::Loaded | State::FailedInit | State::Pending => {
             // What the last game run did only counts for the version that is still installed.
@@ -117,11 +131,16 @@ fn health(found: &Manifests, predicted: &BTreeMap<String, Prediction>, status: &
                     "Failed to start",
                     Some("It loaded, but its start-up reported an error in the last game run. RoPluginHost.log has the details.".to_owned()),
                 ),
-                Some("failed-load") => Health::new(
-                    Tone::Bad,
-                    "Failed to load",
-                    Some("Windows could not load its DLL in the last game run. RoPluginHost.log has the details.".to_owned()),
-                ),
+                Some("failed-load") => {
+                    let reason = recorded.map_or("", |r| r.reason.as_str());
+                    let detail = match reason.strip_prefix("built for a different ") {
+                        // The host found an exe function the DLL imports missing from the running exe.
+                        Some(_) => "It was made for another version of the game. Update plugins to fix it.".to_owned(),
+                        None if reason.is_empty() => "Windows could not load its DLL in the last game run. RoPluginHost.log has the details.".to_owned(),
+                        None => format!("It could not be loaded in the last game run: {reason}."),
+                    };
+                    Health::new(Tone::Bad, "Failed to load", Some(detail))
+                }
                 _ => {
                     let when = if live { "Restart the game to load it." } else { "Loads the next time the game starts." };
                     Health::new(Tone::Info, "Ready", Some(when.to_owned()))
@@ -144,6 +163,38 @@ pub struct Snapshot {
     pub names: Vec<String>,
     /// The status shown for each name.
     pub health: BTreeMap<String, Health>,
+    /// The essential plugins and their dependencies (what setup turns on), marked as recommended.
+    pub recommended: Vec<String>,
+    /// What changed since the running game started; empty when it isn't running.
+    pub pending_changes: Vec<String>,
+}
+
+/// A plugin whose last run failed, for the failure banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub name: String,
+    /// Short: `built for a different Ragexe.exe`, `failed to start`.
+    pub reason: String,
+    /// Rebuilt plugins fix it: the window offers Update.
+    pub other_exe: bool,
+}
+
+/// The plugins that failed in the last run (for the version still installed), from their shown status.
+fn failures(status: &Status, health: &BTreeMap<String, Health>) -> Vec<Failure> {
+    health
+        .iter()
+        .filter(|(_, h)| matches!(h.label, "Failed to load" | "Failed to start"))
+        .map(|(name, h)| {
+            let record = status.plugins.get(name);
+            let other_exe = record.is_some_and(|r| r.built_for_other_exe());
+            let reason = match record {
+                Some(r) if other_exe => r.reason.split(':').next().unwrap_or_default().trim().to_owned(),
+                Some(r) if !r.reason.is_empty() && h.label == "Failed to load" => r.reason.clone(),
+                _ => h.label.to_lowercase(),
+            };
+            Failure { name: name.clone(), reason, other_exe }
+        })
+        .collect()
 }
 
 impl Snapshot {
@@ -158,7 +209,9 @@ impl Snapshot {
         names.sort_by_key(|name| name.to_lowercase());
         let live = status.exists && freshness.live;
         let health = names.iter().map(|name| (name.clone(), health(&found, &predicted, &status, live, name))).collect();
-        Snapshot { client, found, errors, status, predicted, disabled, freshness, names, health }
+        let recommended = ro_plugins_core::setup::recommended(&found);
+        let pending_changes = status::pending_changes(&status, &freshness, &disabled);
+        Snapshot { client, found, errors, status, predicted, disabled, freshness, names, health, recommended, pending_changes }
     }
 
     pub fn is_off(&self, name: &str) -> bool {
@@ -169,9 +222,12 @@ impl Snapshot {
         resolve::dependents(&self.found, name)
     }
 
-    /// Plugins whose installed files have not been through a game start yet.
-    pub fn pending(&self) -> usize {
-        self.health.values().filter(|h| h.tone == Tone::Info).count()
+    pub fn failures(&self) -> Vec<Failure> {
+        failures(&self.status, &self.health)
+    }
+
+    pub fn is_recommended(&self, name: &str) -> bool {
+        self.recommended.iter().any(|r| r == name)
     }
 }
 
@@ -215,24 +271,26 @@ impl BuildListing {
     }
 }
 
-/// Descriptions from `Plugins/<Name>/plugin.json`.
-pub fn descriptions(sources: Option<&Path>) -> BTreeMap<String, PluginJson> {
-    sources.map(manifest::plugin_sources).unwrap_or_default()
-}
-
 /// What the process poll found.
+///
+/// Two notions of "running": `running` is folder-wide (any exe of the client folder) and locks changes, because the
+/// plugin DLLs are per folder and stay locked by whichever exe loaded them. `launched` is the chosen exe only, and
+/// drives the Run button and the running indicator.
 #[derive(Default, Clone, PartialEq)]
 pub struct GameState {
     pub running: Vec<GameProcess>,
+    /// Instances of the chosen exe itself.
+    pub launched: Vec<GameProcess>,
     /// Live image of the pid in status.txt.
     pub recorded_image: Option<PathBuf>,
 }
 
-/// Polls the process table about once a second for the current client.
+/// Polls the process table about once a second for the current client folder and game exe.
 pub struct ProcessWatch {
     pub processes: Arc<Mutex<Processes>>,
     state: Arc<Mutex<GameState>>,
-    client: Arc<Mutex<PathBuf>>,
+    /// The client folder and the chosen exe (empty when none is chosen).
+    target: Arc<Mutex<(PathBuf, PathBuf)>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -240,37 +298,44 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn poll(processes: &Processes, client: &Path) -> GameState {
+/// The client folder of a game exe; empty when no exe is chosen.
+pub fn client_of(exe: &Path) -> PathBuf {
+    exe.parent().map(Path::to_owned).unwrap_or_default()
+}
+
+fn poll(processes: &Processes, (client, exe): &(PathBuf, PathBuf)) -> GameState {
     let status = Status::read(&client.join("plugins"));
     let pid = status.pid();
     GameState {
         running: if client.as_os_str().is_empty() { Vec::new() } else { processes.game(client, &status) },
+        launched: if exe.as_os_str().is_empty() { Vec::new() } else { processes.instances(exe) },
         recorded_image: if pid != 0 { processes.image(pid).map(Path::to_owned) } else { None },
     }
 }
 
 impl ProcessWatch {
-    pub fn start(ctx: egui::Context, client: PathBuf) -> ProcessWatch {
+    pub fn start(ctx: egui::Context, client: PathBuf, exe: PathBuf) -> ProcessWatch {
         let processes = Processes::new();
-        let first = poll(&processes, &client);
+        let target = (client, exe);
+        let first = poll(&processes, &target);
         let watch = ProcessWatch {
             processes: Arc::new(Mutex::new(processes)),
             state: Arc::new(Mutex::new(first)),
-            client: Arc::new(Mutex::new(client)),
+            target: Arc::new(Mutex::new(target)),
             stop: Arc::new(AtomicBool::new(false)),
         };
-        let (processes, state, client, stop) =
-            (watch.processes.clone(), watch.state.clone(), watch.client.clone(), watch.stop.clone());
+        let (processes, state, target, stop) =
+            (watch.processes.clone(), watch.state.clone(), watch.target.clone(), watch.stop.clone());
         std::thread::Builder::new()
             .name("process-poll".into())
             .spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(1000));
-                    let client = lock(&client).clone();
+                    let target = lock(&target).clone();
                     let next = {
                         let mut processes = lock(&processes);
                         processes.refresh();
-                        poll(&processes, &client)
+                        poll(&processes, &target)
                     };
                     let mut current = lock(&state);
                     if *current != next {
@@ -287,11 +352,12 @@ impl ProcessWatch {
         lock(&self.state).clone()
     }
 
-    pub fn set_client(&self, client: PathBuf) {
+    pub fn set_target(&self, client: PathBuf, exe: PathBuf) {
+        let target = (client, exe);
         let mut processes = lock(&self.processes);
         processes.refresh();
-        *lock(&self.state) = poll(&processes, &client);
-        *lock(&self.client) = client;
+        *lock(&self.state) = poll(&processes, &target);
+        *lock(&self.target) = target;
     }
 
     /// The process table refreshed now, for a mutation's running-game check.
@@ -370,7 +436,16 @@ mod tests {
                         range: Range::parse(range).unwrap(),
                     })
                     .collect();
-                let manifest = Manifest { path: PathBuf::new(), name: (*name).to_owned(), version: Version::parse(version).unwrap(), depends };
+                let manifest = Manifest {
+                    path: PathBuf::new(),
+                    name: (*name).to_owned(),
+                    category: "T".to_owned(),
+                    version: Version::parse(version).unwrap(),
+                    description: String::new(),
+                    depends,
+                    conflicts: Vec::new(),
+                    settings: Vec::new(),
+                };
                 ((*name).to_owned(), manifest)
             })
             .collect()
@@ -419,5 +494,37 @@ mod tests {
         assert_eq!(shown(&wrong, &[], "", false, "Effects").detail.as_deref(), Some("Needs Base ^1.0.0, but 0.9.0 is installed."));
         let alone = found(&[("Effects", "0.1.0", &[("Base", ">=1.0.0 <2.0.0-0")])]);
         assert_eq!(shown(&alone, &[], "", false, "Effects").detail.as_deref(), Some("Needs Base, which isn't installed."));
+    }
+
+    #[test]
+    fn both_sides_of_a_conflict_need_attention() {
+        let mut plugins = found(&[("High", "1.0.0", &[]), ("Low", "1.0.0", &[]), ("Other", "1.0.0", &[])]);
+        plugins.get_mut("Low").unwrap().conflicts = vec!["High".to_owned()];
+        let winner = shown(&plugins, &[], "", false, "High");
+        assert!(winner.needs_attention(), "{winner:?}");
+        assert_eq!(winner.detail.as_deref(), Some("Loads, but conflicts with Low, which can't load while this one is on. Turn one off."));
+        assert!(shown(&plugins, &[], "", false, "Low").needs_attention());
+        assert!(!shown(&plugins, &[], "", false, "Other").needs_attention());
+        // Turning the loser off ends the conflict for both.
+        assert!(!shown(&plugins, &["Low"], "", false, "High").needs_attention());
+    }
+
+    #[test]
+    fn failures_name_the_reason_and_whether_update_fixes_it() {
+        let plugins = found(&[("A", "1.0.0", &[]), ("B", "1.0.0", &[]), ("C", "1.0.0", &[]), ("D", "2.0.0", &[])]);
+        let text = "RoPluginHost\t1.0.0\tpid 1\nA\t1.0.0\tfailed-load\tbuilt for a different Ragexe.exe: missing ?Foo@@\t\n\
+B\t1.0.0\tfailed-init\tRoPlugin_Init returned false\t\nC\t1.0.0\tloaded\t\t\nD\t1.0.0\tfailed-load\tLoadLibrary 126\t\n";
+        let dlls: Vec<String> = plugins.keys().cloned().collect();
+        let predicted = resolve::predict_from(&plugins, &dlls, &[]);
+        let status = Status::parse(text);
+        let health = plugins.keys().map(|name| (name.clone(), health(&plugins, &predicted, &status, false, name))).collect();
+        // D failed with an older version than the one installed now: not a failure any more.
+        assert_eq!(
+            failures(&status, &health),
+            [
+                Failure { name: "A".into(), reason: "built for a different Ragexe.exe".into(), other_exe: true },
+                Failure { name: "B".into(), reason: "failed to start".into(), other_exe: false },
+            ]
+        );
     }
 }
