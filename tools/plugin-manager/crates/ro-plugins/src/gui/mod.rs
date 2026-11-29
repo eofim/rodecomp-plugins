@@ -3,7 +3,6 @@
 //! files sit under "Technical details". Changes go through the same core rules as the CLI. It repaints only on
 //! input, file events and process changes.
 
-mod settings;
 mod model;
 mod theme;
 
@@ -16,7 +15,7 @@ use eframe::egui::{
     ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
 use egui_phosphor::regular as icon;
-use ro_plugins_core::manifest::{self, FieldKind, PluginJson};
+use ro_plugins_core::manifest::{self, PluginJson};
 use ro_plugins_core::ops::{Change, Client, EXIT_RUNNING, Outcome};
 use ro_plugins_core::resolve::{self, State};
 use ro_plugins_core::status::Processes;
@@ -91,8 +90,6 @@ enum Action {
     PickClient,
     PickBuild,
     Reload,
-    /// Write the in-memory settings editor to plugins\<Name>.ini.
-    SaveSettings,
 }
 
 struct App {
@@ -112,8 +109,6 @@ struct App {
     page: Page,
     uninstall: Option<UninstallDialog>,
     actions: Vec<Action>,
-    /// The settings editor for the selected plugin, loaded lazily from its plugin.json schema.
-    settings: Option<settings::Editor>,
 }
 
 fn search_id() -> Id {
@@ -166,7 +161,6 @@ impl App {
             page: Page::Plugins,
             uninstall: None,
             actions: Vec::new(),
-            settings: None,
         };
         app.reload();
         app
@@ -199,7 +193,6 @@ impl App {
     fn set_client(&mut self, client: PathBuf) {
         self.client = client;
         self.selected = None;
-        self.settings = None;
         self.page = Page::Plugins;
         self.processes.set_client(self.client.clone());
         self.game = self.processes.state();
@@ -273,7 +266,6 @@ impl App {
             Action::Select(name) => {
                 self.selected = Some(name);
                 self.page = Page::Plugins;
-                self.settings = None;
             }
             Action::SetOff(name, off) => self.set_off(name, off),
             Action::RestoreDisabled(names) => {
@@ -352,22 +344,6 @@ impl App {
             Action::Reload => {
                 self.descriptions = model::descriptions(paths::plugin_sources().as_deref());
                 self.reload();
-            }
-            Action::SaveSettings => {
-                let result = match (&self.snapshot, &self.selected, &self.settings) {
-                    (Some(snapshot), Some(name), Some(editor)) => {
-                        let path = snapshot.client.plugins.join(format!("{name}.ini"));
-                        std::fs::create_dir_all(&snapshot.client.plugins)
-                            .and_then(|()| std::fs::write(&path, editor.serialize()))
-                            .map_err(|error| format!("Could not save {name}.ini: {error}"))
-                    }
-                    _ => Err("Choose a game folder first.".to_owned()),
-                };
-                match result {
-                    Ok(()) if self.running() => self.notify(Tone::Good, "Saved. Restart the game for it to take effect.", None),
-                    Ok(()) => self.notify(Tone::Good, "Settings saved", None),
-                    Err(error) => self.notify(Tone::Bad, error, None),
-                }
             }
         }
     }
@@ -649,102 +625,6 @@ impl App {
                     });
                 });
             });
-        }
-
-        if manifest.is_some() && self.descriptions.get(&name).is_some_and(|json| json.settings.is_some()) {
-            let ini_path = snapshot.client.plugins.join(format!("{name}.ini"));
-            if self.settings.is_none() {
-                if let Some(schema) = self.descriptions.get(&name).and_then(|json| json.settings.as_ref()) {
-                    self.settings = Some(settings::Editor::load(schema, &ini_path));
-                }
-            }
-
-            ui.add_space(22.0);
-            theme::section(ui, "Settings");
-            ui.label(
-                RichText::new("Stored in this plugin's .ini next to the game. Changes apply the next time the game starts.")
-                    .size(12.5)
-                    .color(theme::MUTED),
-            );
-            ui.add_space(6.0);
-
-            let mut save = false;
-            if let Some(editor) = self.settings.as_mut() {
-                let dirty = editor.differs_from(&ini_path);
-                card(ui, |ui| {
-                    let mut last_group = String::new();
-                    for field in &mut editor.fields {
-                        if field.group != last_group {
-                            if !last_group.is_empty() {
-                                divider(ui);
-                            }
-                            last_group = field.group.clone();
-                            if !field.group.is_empty() {
-                                ui.label(RichText::new(&field.group).size(11.5).color(theme::MUTED));
-                            }
-                        }
-                        let field_id = ui.id().with(&field.id);
-                        if field.kind == FieldKind::List {
-                            if !field.label.is_empty() {
-                                ui.label(RichText::new(&field.label).color(theme::TEXT));
-                            }
-                            let key_hint = field.key_label.clone();
-                            let value_hint = field.value_label.clone();
-                            let mut remove = None;
-                            for (index, (key, value)) in field.rows.iter_mut().enumerate() {
-                                row(ui, |ui| {
-                                    ui.add(egui::TextEdit::singleline(key).hint_text(&key_hint).desired_width(150.0));
-                                    ui.add(egui::TextEdit::singleline(value).hint_text(&value_hint).desired_width(210.0));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if theme::quiet_button(ui, icon::X, theme::MUTED, theme::RED).clicked() {
-                                            remove = Some(index);
-                                        }
-                                    });
-                                });
-                            }
-                            if let Some(index) = remove {
-                                field.rows.remove(index);
-                            }
-                            if theme::quiet_button(ui, "+ Add", theme::ACCENT, theme::ACCENT).clicked() {
-                                field.rows.push((String::new(), String::new()));
-                            }
-                        } else {
-                            row(ui, |ui| match field.kind {
-                                FieldKind::Toggle => {
-                                    ui.label(RichText::new(&field.label).color(theme::TEXT));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::hover());
-                                        theme::toggle(ui, rect, field_id, &mut field.enabled, true);
-                                    });
-                                }
-                                FieldKind::Text | FieldKind::OptionalText => {
-                                    if field.kind == FieldKind::OptionalText {
-                                        ui.checkbox(&mut field.enabled, "");
-                                    }
-                                    ui.label(RichText::new(&field.label).color(theme::TEXT));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let edit = egui::TextEdit::singleline(&mut field.value).hint_text(&field.default).desired_width(250.0);
-                                        ui.add_enabled(field.enabled, edit);
-                                    });
-                                }
-                                FieldKind::List => {}
-                            });
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(dirty, theme::primary("Save")).clicked() {
-                        save = true;
-                    }
-                    if dirty {
-                        ui.label(RichText::new("Unsaved changes").size(12.0).color(theme::AMBER));
-                    }
-                });
-            }
-            if save {
-                self.actions.push(Action::SaveSettings);
-            }
         }
 
         let depends = manifest.map(|m| m.depends.as_slice()).unwrap_or_default();

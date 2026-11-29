@@ -1,1 +1,0 @@
-{"name": "DataFolderFirst", "version": "1.0.0", "description": "Reads loose files from the data folder before checking GRF archives. Useful for testing custom sprites, textures or lua files without repacking the GRF."}

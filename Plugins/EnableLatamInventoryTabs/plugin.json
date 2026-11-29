@@ -1,6 +1,0 @@
-{
-  "name": "EnableLatamInventoryTabs",
-  "version": "1.0.0",
-  "description": "Reproduces the RO LATAM inventory side tabs using the vertical bitmap strip UITab (type 4, 21x134, basic_interface\\tab_pri_01..04.bmp) with per-tab tooltips.",
-  "libs": []
-}

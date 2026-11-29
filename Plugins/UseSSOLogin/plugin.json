@@ -1,7 +1,0 @@
-{
-  "name": "UseSSOLogin",
-  "version": "1.0.0",
-  "description": "Forces the client to send the SSO login packet (0x825) instead of the old login packet (0x64), enabling login launchers with auth tokens.",
-  "dependencies": {},
-  "libs": ["iphlpapi.lib", "winmm.lib"]
-}
