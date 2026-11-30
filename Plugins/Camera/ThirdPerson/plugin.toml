@@ -1,0 +1,29 @@
+name = "ThirdPerson"
+category = "Camera"
+version = "1.0.0"
+description = "A third-person camera behind your character, as in most 3D online games: hold the right mouse button to turn the camera, walk with the keys in the W A S D position (Z Q S D on AZERTY), mouse wheel to zoom. Clicking works as usual."
+conflicts = ["CamAngle", "Zoom", "FreeIndoorCamera"]
+libs = ["user32.lib"]
+
+[settings.Sensitivity]
+type = "float"
+label = "Mouse sensitivity"
+description = "Degrees the camera turns per mouse pixel while the right button is held."
+default = 0.3
+min = 0.05
+max = 1.5
+step = 0.05
+
+[settings.InvertY]
+type = "bool"
+label = "Invert mouse up/down"
+default = false
+
+[settings.Distance]
+type = "float"
+label = "Starting distance"
+description = "How far behind your character the camera starts; the mouse wheel changes it."
+default = 180
+min = 60
+max = 600
+step = 10

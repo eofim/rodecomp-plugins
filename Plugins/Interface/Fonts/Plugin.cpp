@@ -13,10 +13,14 @@
 //   would load), every System\Font\*.ttf is added as a private font with AddFontResourceExA. The client creates those
 //   fonts with face names such as "RixSquirrel_10.eot" (CreateFontIndirectA from FontCache::Get and
 //   CreateEmbeddedFont); a gdi32!CreateFontIndirectA detour strips the ".eot" so the face matches the TrueType family.
+// - Charset also applies where text is drawn: TextContext::SetFont gives the system families (below 20) charsets[family],
+//   HANGUL for family 0 on Korea, and DrawText/MeasurePart convert the bytes with CodePage(m_charset), 949 for HANGUL,
+//   whatever g_textCodePage is (Latin-1 accents then pair up into Korean characters). The detour sets m_charset to
+//   Charset for those families, so text is converted with the codepage of the fonts it is drawn with.
 // - CustomFontsCharset: TextContext::SetFont gives families 20 and up charsets[family], a zero (ANSI) entry, on every
 //   service type but Korea; the detour sets the service type's own charset instead, as WARP's table does.
-//   TrueTypeFonts needs it and turns it on. Charset (system fonts, CreateFontA) and CustomFontsCharset (custom fonts,
-//   TextContext) apply to disjoint font sets and never override each other.
+//   TrueTypeFonts needs it and turns it on. Charset (system fonts) and CustomFontsCharset (custom fonts) apply to
+//   disjoint font families and never override each other.
 #include "RoPlugin.h"
 
 #include "Client/Session/Session.h"
@@ -75,6 +79,7 @@ namespace {
   WeightMode g_weightMode;
   int g_weight, g_weightOffset, g_normalWeight, g_boldWeight;
   int g_charset = -1;  // -1: unchanged
+  bool g_customFontsCharset;
   int g_codePage = -1; // -1: unchanged
 
   thread_local bool g_inSystemFont;
@@ -183,8 +188,11 @@ namespace {
   struct TextContextHook : TextContext {
     void SetFont(int family, int height, unsigned char bold, unsigned char italic) {
       (this->*g_originalSetFont)(family, height, bold, italic);
-      if (family >= kFirstCustomFamily && g_serviceType >= 0 &&
-          g_serviceType < static_cast<int>(sizeof(kServiceCharsets))) {
+      if (family < kFirstCustomFamily) {
+        if (g_charset >= 0) {
+          this->m_charset = static_cast<unsigned>(g_charset);
+        }
+      } else if (g_customFontsCharset && g_serviceType >= 0 && g_serviceType < static_cast<int>(sizeof(kServiceCharsets))) {
         this->m_charset = kServiceCharsets[g_serviceType];
       }
     }
@@ -285,7 +293,8 @@ RO_PLUGIN_EXPORT bool RoPlugin_Init(const RoHostApi* host) {
 
   const bool trueTypeFonts = host->SettingBool(kName, "TrueTypeFonts");
   const bool customFontsCharset = trueTypeFonts || host->SettingBool(kName, "CustomFontsCharset");
-  if (customFontsCharset &&
+  g_customFontsCharset = customFontsCharset;
+  if ((customFontsCharset || g_charset >= 0) &&
       !ro::Hook(host, &TextContext::SetFont, &TextContextHook::SetFont, g_originalSetFont, kName)) {
     return false;
   }

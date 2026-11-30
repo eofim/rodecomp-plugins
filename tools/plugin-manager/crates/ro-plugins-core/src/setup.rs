@@ -20,11 +20,13 @@ use crate::settings;
 use crate::status::{Processes, Status};
 
 /// Plugins a fresh setup turns on, with their dependencies; every other new plugin starts off.
-pub const ESSENTIAL: &[&str] = &["ClientInfo", "GrfsEmbedded", "ReadDataFolderFirst", "ServiceFixes", "SystemTweaks"];
+pub const ESSENTIAL: &[&str] = &["ClientInfo", "Fonts", "GrfsEmbedded", "ReadDataFolderFirst", "ServiceFixes", "SystemTweaks"];
 
 /// Setting values a plugin gets when setup or update installs it into a client for the first time, where they differ
 /// from its plugin.toml default. A plugin already installed keeps the user's values.
 pub const RECOMMENDED_SETTINGS: &[(&str, &str, RecommendedValue)] = &[
+    ("Fonts", "Charset", RecommendedValue::Text("ANSI")),
+    ("Fonts", "CodePage", RecommendedValue::Int(1252)),
     ("GrfsEmbedded", "Source", RecommendedValue::Text("List")),
     ("GrfsEmbedded", "Archives", RecommendedValue::List(&["data.grf", "new.grf"])),
     ("ServiceFixes", "KoreanExternalSettings", RecommendedValue::Bool(true)),
@@ -37,6 +39,7 @@ pub const RECOMMENDED_SETTINGS: &[(&str, &str, RecommendedValue)] = &[
 #[derive(Debug, Clone, Copy)]
 pub enum RecommendedValue {
     Bool(bool),
+    Int(i64),
     Text(&'static str),
     List(&'static [&'static str]),
 }
@@ -45,6 +48,7 @@ impl RecommendedValue {
     fn to_toml(self) -> toml_edit::Value {
         match self {
             RecommendedValue::Bool(value) => value.into(),
+            RecommendedValue::Int(value) => value.into(),
             RecommendedValue::Text(value) => value.into(),
             RecommendedValue::List(values) => values.iter().copied().collect::<toml_edit::Array>().into(),
         }
